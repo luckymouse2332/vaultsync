@@ -1,0 +1,845 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rename as fsRename,
+	rm,
+	stat,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { connect as tcpConnect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { once } from "node:events";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import type {
+	DataAdapter,
+	TFile as TFileType,
+	TFolder as TFolderType,
+	Vault,
+} from "obsidian";
+
+const { MockTFile, MockTFolder } = vi.hoisted(() => ({
+	MockTFile: class TFile {
+		path = "";
+		name = "";
+		basename = "";
+		extension = "";
+		stat = { ctime: 0, mtime: 0, size: 0 };
+	},
+	MockTFolder: class TFolder {
+		path = "";
+		name = "";
+		children: unknown[] = [];
+	},
+}));
+vi.mock("obsidian", () => ({ TFile: MockTFile, TFolder: MockTFolder }));
+
+import { Index, VaultFiles } from "../../apps/obsidian-plugin/src/storage";
+import { sha, validPath } from "../../packages/protocol/src";
+import {
+	Engine,
+	Http,
+	Loop,
+	type Files,
+	type Persistence,
+	type State,
+} from "../../packages/sync-core/src";
+import { bytes, client, Disk, Link } from "../simulation/client";
+
+const secret = crypto.randomUUID();
+let child: ChildProcess;
+let dir: string;
+let url: string;
+
+async function startServer(dbName = "audit.sqlite") {
+	child = spawn(
+		`target/debug/vaultsync${process.platform === "win32" ? ".exe" : ""}`,
+		[],
+		{
+			env: {
+				...process.env,
+				VAULTSYNC_ADMIN: secret,
+				VAULTSYNC_DB: join(dir, dbName),
+				VAULTSYNC_ADDR: "127.0.0.1:0",
+			},
+			stdio: ["ignore", "pipe", "inherit"],
+		},
+	);
+	if (!child.stdout) throw Error("Missing stdout");
+	const [out] = await Promise.race([
+		once(child.stdout, "data"),
+		once(child, "exit").then(() => {
+			throw Error("server exited");
+		}),
+	]);
+	child.stdout.resume();
+	url = `http://${JSON.parse(out.toString()).fields.address}`;
+	expect((await fetch(`${url}/health`)).ok).toBe(true);
+}
+
+async function killServer() {
+	if (child?.exitCode === null && child.signalCode === null) {
+		const done = once(child, "exit");
+		child.kill("SIGKILL");
+		await done;
+	}
+}
+
+beforeAll(async () => {
+	dir = await mkdtemp(join(tmpdir(), "vaultsync-audit-"));
+	await startServer();
+});
+
+afterAll(async () => {
+	await killServer();
+	await rm(dir, { recursive: true, force: true });
+});
+
+async function createVaultPair() {
+	const res = await fetch(`${url}/v1/vaults`, {
+		method: "POST",
+		headers: { Authorization: `Bearer ${secret}` },
+	});
+	expect(res.status).toBe(200);
+	const { vault, join: joinToken } = (await res.json()) as {
+		vault: string;
+		join: string;
+	};
+	return {
+		a: await client(url, vault, joinToken),
+		b: await client(url, vault, joinToken),
+		vault,
+		joinToken,
+	};
+}
+
+// Real OS directory-backed Files + Persistence to exercise real Windows/macOS case-insensitivity.
+class RealOsDisk implements Files, Persistence {
+	index: string | null = null;
+	constructor(readonly root: string) {}
+	async load(): Promise<State | null> {
+		return this.index ? (JSON.parse(this.index) as State) : null;
+	}
+	async save(s: State) {
+		this.index = JSON.stringify(s);
+	}
+	async list(): Promise<string[]> {
+		const out: string[] = [];
+		const walk = async (rel: string) => {
+			const entries = await readdir(join(this.root, rel), {
+				withFileTypes: true,
+			});
+			for (const entry of entries) {
+				const next = rel ? `${rel}/${entry.name}` : entry.name;
+				if (entry.isDirectory()) await walk(next);
+				else if (entry.isFile()) out.push(next);
+			}
+		};
+		await walk("");
+		return out;
+	}
+	async read(p: string): Promise<Uint8Array | null> {
+		try {
+			return new Uint8Array(await readFile(join(this.root, p)));
+		} catch {
+			return null;
+		}
+	}
+	async replace(p: string, expected: string | null, body: Uint8Array | null) {
+		const current = await this.read(p);
+		if ((current ? await sha(current) : null) !== expected)
+			throw Error(`stale write at ${p}`);
+		const full = join(this.root, p);
+		if (body) {
+			await mkdir(dirname(full), { recursive: true });
+			await writeFile(full, body);
+		} else {
+			await unlink(full);
+		}
+	}
+}
+
+// Minimal Obsidian Vault + DataAdapter harness backed by a real isolated temp directory.
+function createMockObsidianVault(root: string, stripBomInProcess = true) {
+	const files = new Map<string, TFileType>();
+	const folders = new Map<string, TFolderType>();
+	const makeTFile = (p: string, size: number): TFileType => {
+		const f = new MockTFile() as unknown as TFileType;
+		const base = p.split("/").pop() ?? p;
+		const dot = base.lastIndexOf(".");
+		f.path = p;
+		f.name = base;
+		f.basename = dot > 0 ? base.slice(0, dot) : base;
+		f.extension = dot > 0 ? base.slice(dot + 1) : "";
+		f.stat = { ctime: 0, mtime: 0, size };
+		return f;
+	};
+	const makeTFolder = (p: string): TFolderType => {
+		const f = new MockTFolder() as unknown as TFolderType;
+		f.path = p;
+		f.name = p.split("/").pop() ?? p;
+		f.children = [];
+		return f;
+	};
+	const adapter: Partial<DataAdapter> = {
+		async exists(p: string, sensitive?: boolean) {
+			const full = join(root, p);
+			try {
+				await stat(full);
+			} catch {
+				return false;
+			}
+			if (!sensitive) return true;
+			const parent = dirname(full);
+			const base = p.split("/").pop() ?? p;
+			return (await readdir(parent)).includes(base);
+		},
+		async mkdir(p: string) {
+			await mkdir(join(root, p), { recursive: true });
+		},
+		async write(p: string, data: string) {
+			const full = join(root, p);
+			await mkdir(dirname(full), { recursive: true });
+			await writeFile(full, data, "utf8");
+		},
+		async read(p: string) {
+			const text = await readFile(join(root, p), "utf8");
+			return stripBomInProcess ? text.replace(/^\uFEFF/, "") : text;
+		},
+		async readBinary(p: string) {
+			const buf = await readFile(join(root, p));
+			return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+		},
+		async rename(from: string, to: string) {
+			const dst = join(root, to);
+			await mkdir(dirname(dst), { recursive: true });
+			await fsRename(join(root, from), dst);
+		},
+	};
+	const vault: Partial<Vault> = {
+		adapter: adapter as DataAdapter,
+		getFiles() {
+			return [...files.values()].filter(
+				(f) => !f.path.split("/").some((s) => s.startsWith(".")),
+			);
+		},
+		getAbstractFileByPath(p: string) {
+			return files.get(p) ?? folders.get(p) ?? null;
+		},
+		async readBinary(file: TFileType) {
+			return (adapter.readBinary as (p: string) => Promise<ArrayBuffer>)(
+				file.path,
+			);
+		},
+		async createFolder(p: string) {
+			// Real OS mkdir without recursive fails when directory already exists (including case-alias on Windows/macOS).
+			await mkdir(join(root, p));
+			const folder = makeTFolder(p);
+			folders.set(p, folder);
+			return folder;
+		},
+		async createBinary(p: string, data: ArrayBuffer) {
+			const full = join(root, p);
+			await writeFile(full, new Uint8Array(data));
+			const tf = makeTFile(p, data.byteLength);
+			files.set(p, tf);
+			return tf;
+		},
+		async rename(file, newPath: string) {
+			await (adapter.rename as (a: string, b: string) => Promise<void>)(
+				file.path,
+				newPath,
+			);
+			files.delete(file.path);
+			file.path = newPath;
+			if (!newPath.split("/").some((s) => s.startsWith(".")))
+				files.set(newPath, file as TFileType);
+		},
+		async process(file: TFileType, fn: (data: string) => string) {
+			const current = await (adapter.read as (p: string) => Promise<string>)(
+				file.path,
+			);
+			const next = fn(current);
+			await writeFile(join(root, file.path), next, "utf8");
+			file.stat.size = Buffer.byteLength(next);
+			return next;
+		},
+	};
+	return { vault: vault as Vault, files, folders };
+}
+
+test("[AUDIT REPRO C-1] case-only rename on case-insensitive FS silently deletes the file across all devices", async () => {
+	if (process.platform !== "win32" && process.platform !== "darwin") return;
+	const { a, vault, joinToken } = await createVaultPair();
+	const bRoot = await mkdtemp(join(dir, "ntfs-b-"));
+	const { token: bToken } = await new Http(url, vault, joinToken).register();
+	const bDisk = new RealOsDisk(bRoot);
+	const bNet = new Http(url, vault, bToken);
+	const bEngine = new Engine(bDisk, bDisk, bNet);
+
+	// 1. Device A creates "Note.md" and both devices sync.
+	a.disk.write("Note.md", "important research");
+	await a.sync();
+	await bEngine.sync();
+	expect(await bDisk.list()).toEqual(["Note.md"]);
+
+	// 2. Device A performs a case-only rename "Note.md" -> "note.md" and syncs.
+	a.disk.files.delete("Note.md");
+	a.disk.write("note.md", "important research");
+	await a.engine.rename("Note.md", "note.md");
+	await a.sync();
+
+	// 3. Device B (on real case-insensitive NTFS) pulls and applies the rename:
+	// hashAt("note.md") aliases "Note.md" and matches to.hash, skipping write,
+	// then replace("Note.md", expected, null) unlinks the ONLY file on disk!
+	await bEngine.sync();
+	expect(await bDisk.list()).toEqual([]);
+
+	// 4. Next normal sync cycle on B scans the missing file as a local deletion,
+	// commits a tombstone to the server, and Device A deletes its copy too!
+	await bEngine.sync();
+	await a.sync();
+	expect(await a.disk.list()).toEqual([]);
+	const log = await a.net.changes(0);
+	expect(log.at(-1)).toMatchObject({ path: "note.md", hash: null });
+});
+
+test("[AUDIT REPRO C-2] two-file swap of identical-content notes while peer is offline silently destroys one file on all devices", async () => {
+	const { a, b } = await createVaultPair();
+	// Two empty (or template) notes synced across A and B.
+	a.disk.write("a.md", "");
+	a.disk.write("b.md", "");
+	await a.sync();
+	await b.sync();
+	expect((await b.disk.list()).sort()).toEqual(["a.md", "b.md"]);
+
+	// While B is offline, A swaps a.md <-> b.md via tmp.md (syncing intermediate step so server accepts).
+	a.disk.files.delete("a.md");
+	a.disk.write("tmp.md", "");
+	await a.engine.rename("a.md", "tmp.md");
+	await a.sync();
+
+	a.disk.files.delete("b.md");
+	a.disk.write("a.md", "");
+	await a.engine.rename("b.md", "a.md");
+	await a.sync();
+
+	a.disk.files.delete("tmp.md");
+	a.disk.write("b.md", "");
+	await a.engine.rename("tmp.md", "b.md");
+	await a.sync();
+	expect((await a.disk.list()).sort()).toEqual(["a.md", "b.md"]);
+
+	// B comes online: reconcile() applies F2 (b.md -> a.md) then F1 (a.md -> b.md),
+	// deleting "a.md" on B without realizing F2 just moved into "a.md"!
+	await b.sync();
+	expect(await b.disk.list()).toEqual(["b.md"]);
+
+	// Next sync cycle on B propagates a tombstone for "a.md", deleting "a.md" on A as well!
+	await b.sync();
+	await a.sync();
+	expect(await a.disk.list()).toEqual(["b.md"]);
+});
+
+test("[AUDIT REPRO C-3] remote delete + remote rename onto edited local path permanently bricks sync() and keepBoth()", async () => {
+	const { a, b } = await createVaultPair();
+	a.disk.write("a.md", "file-1");
+	a.disk.write("b.md", "file-2");
+	await a.sync();
+	await b.sync();
+
+	// On A: delete b.md (F2), and rename a.md (F1) -> b.md.
+	a.disk.files.delete("b.md");
+	await a.sync();
+	a.disk.files.delete("a.md");
+	a.disk.write("b.md", "file-1");
+	await a.engine.rename("a.md", "b.md");
+	await a.sync();
+
+	// On B (offline): user edited b.md (F2).
+	b.disk.write("b.md", "file-2-edited");
+
+	// First sync on B detects two conflicts pointing to "b.md".
+	const [c0, c1] = await b.sync();
+	if (!c0 || !c1) throw Error("Expected 2 conflicts");
+
+	// Subsequent sync() AND keepBoth() are permanently bricked forever!
+	await expect(b.sync()).rejects.toThrow("Local file changed during apply");
+	await expect(b.engine.keepBoth(c0)).rejects.toThrow(
+		"Local file changed during apply",
+	);
+	await expect(b.engine.keepBoth(c1)).rejects.toThrow(
+		"Local file changed during apply",
+	);
+});
+
+test("[AUDIT REPRO C-4] Rust vs TypeScript validPath divergence on CON\\uFEFF.txt poisons vault revision log permanently", async () => {
+	const { a, b } = await createVaultPair();
+	const poisonedPath = "CON\uFEFF.txt";
+	// TypeScript protocol rejects this path:
+	expect(validPath(poisonedPath)).toBe(false);
+
+	const h = await sha(bytes("poison"));
+	await a.net.put(h, bytes("poison"));
+
+	// Rust server accepts it into the immutable append-only revisions log!
+	const res = await fetch(`${a.net.root}/ops`, {
+		method: "POST",
+		headers: {
+			Authorization: `Bearer ${a.token}`,
+			"Content-Type": "application/json",
+		},
+		body: JSON.stringify({
+			v: 1,
+			op: crypto.randomUUID(),
+			file: crypto.randomUUID(),
+			path: poisonedPath,
+			hash: h,
+			base: null,
+		}),
+	});
+	expect(res.status).toBe(200);
+	const committed = (await res.json()) as { file: string; rev: string };
+
+	// Even if immediately deleted in seq=2, seq=1 remains in changes?after=0 forever!
+	const del = await fetch(`${a.net.root}/ops`, {
+		method: "POST",
+		headers: {
+			Authorization: `Bearer ${a.token}`,
+			"Content-Type": "application/json",
+		},
+		body: JSON.stringify({
+			v: 1,
+			op: crypto.randomUUID(),
+			file: committed.file,
+			path: poisonedPath,
+			hash: null,
+			base: committed.rev,
+		}),
+	});
+	expect(del.status).toBe(200);
+
+	// Every client in the vault is permanently bricked on pull()!
+	await expect(a.sync()).rejects.toThrow("Invalid revision");
+	await expect(b.sync()).rejects.toThrow("Invalid revision");
+});
+
+test("[AUDIT REPRO H-1] 16 unauthenticated slow PUT connections starve GlobalConcurrencyLimitLayer(16) and hang /health", async () => {
+	const parsed = new URL(url);
+	const port = Number(parsed.port);
+	const fakeVault = crypto.randomUUID();
+	const fakeHash = "0".repeat(64);
+	const sockets: Socket[] = [];
+	try {
+		for (let i = 0; i < 16; i++) {
+			const sock = tcpConnect(port, "127.0.0.1");
+			await once(sock, "connect");
+			// Unauthenticated PUT declaring 1024-byte body, sending 0 body bytes:
+			// Axum's Bytes extractor blocks inside GlobalConcurrencyLimitLayer(16) pre-auth with no timeout!
+			sock.write(
+				`PUT /v1/${fakeVault}/objects/${fakeHash} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1024\r\n\r\n`,
+			);
+			sockets.push(sock);
+		}
+		// Give hyper 80ms to accept all 16 streams into the concurrency layer.
+		await new Promise((r) => setTimeout(r, 80));
+
+		// Even GET /health now hangs completely and times out!
+		let healthTimedOut = false;
+		try {
+			await fetch(`${url}/health`, { signal: AbortSignal.timeout(400) });
+		} catch {
+			healthTimedOut = true;
+		}
+		expect(healthTimedOut).toBe(true);
+	} finally {
+		for (const s of sockets) s.destroy();
+		await new Promise((r) => setTimeout(r, 50));
+	}
+	// Once stalled sockets close, server responds again.
+	expect((await fetch(`${url}/health`)).ok).toBe(true);
+});
+
+test("[AUDIT REPRO H-2] crash between finishResolution pull() save and apply() save rolls s.heads[copy.file] backwards behind s.cursor, losing remote edit", async () => {
+	const { a, vault, joinToken } = await createVaultPair();
+	a.disk.write("doc.md", "base");
+	await a.sync();
+
+	const { token: bToken } = await new Http(url, vault, joinToken).register();
+	let crashAfterCursorFour = false;
+	class CrashDisk extends Disk {
+		override async save(s: State) {
+			await super.save(s);
+			// Process crashes right after pull() inside finishResolution persists cursor=4 (before apply() saves s.intent):
+			if (crashAfterCursorFour && s.cursor === 4 && !s.intent) {
+				crashAfterCursorFour = false;
+				throw Error("process crash after pull save");
+			}
+		}
+	}
+	const bDisk = new CrashDisk();
+	let injected = false;
+	class InterceptLink extends Link {
+		override async submit(op: Parameters<Link["submit"]>[0]) {
+			const ack = await super.submit(op);
+			if (!injected && op.path.includes("(conflict ")) {
+				injected = true;
+				const hNew = await sha(bytes("peer-edited-conflict-copy"));
+				await a.net.put(hNew, bytes("peer-edited-conflict-copy"));
+				await a.net.submit({
+					v: 1,
+					op: crypto.randomUUID(),
+					file: ack.file,
+					path: ack.path,
+					hash: hNew,
+					base: ack.rev,
+				});
+				crashAfterCursorFour = true;
+			}
+			return ack;
+		}
+	}
+	const bNet = new InterceptLink(url, vault, bToken);
+	let bEngine = new Engine(bDisk, bDisk, bNet);
+	await bEngine.sync();
+
+	a.disk.write("doc.md", "remote-main");
+	await a.sync();
+	bDisk.write("doc.md", "local-edit");
+	const [conflict] = await bEngine.sync();
+	if (!conflict) throw Error("Expected conflict");
+
+	await expect(bEngine.keepBoth(conflict)).rejects.toThrow(
+		"process crash after pull save",
+	);
+
+	// B restarts: s.resolution is still active and s.intent is undefined, while s.cursor is already 4!
+	// finishResolution replays submit(copy) -> idempotent seq 3 -> overwrites s.heads[copy.file] = seq 3 (< cursor 4)!
+	bEngine = new Engine(bDisk, bDisk, bNet);
+	expect(await bEngine.sync()).toHaveLength(0);
+	await a.sync();
+
+	// B's cursor is 4 (caught up), yet B permanently lost seq 4 ("peer-edited-conflict-copy")!
+	expect((await bDisk.load())?.cursor).toBe(4);
+	const copyPath = [...bDisk.files.keys()].find((p) =>
+		p.includes("(conflict "),
+	);
+	if (!copyPath) throw Error("Missing conflict copy");
+	expect(new TextDecoder().decode(bDisk.files.get(copyPath))).toBe(
+		"local-edit",
+	);
+	expect(new TextDecoder().decode(a.disk.files.get(copyPath))).toBe(
+		"peer-edited-conflict-copy",
+	);
+});
+
+test("[AUDIT REPRO H-3] rename during in-progress scan() deletes original File ID before engine.rename() runs", async () => {
+	const { a, vault, joinToken } = await createVaultPair();
+	const { token } = await new Http(url, vault, joinToken).register();
+	let hooked = false;
+	let engine!: Engine;
+	let renameDone: Promise<void> | undefined;
+
+	class SlowScanDisk extends Disk {
+		override async read(p: string) {
+			const res = await super.read(p);
+			if (hooked && p === "01-first.md") {
+				hooked = false;
+				// User renames "02-target.md" -> "02-renamed.md" while scan() is hashing "01-first.md".
+				this.files.delete("02-target.md");
+				this.write("02-renamed.md", "preserve-identity");
+				renameDone = engine.rename("02-target.md", "02-renamed.md");
+			}
+			return res;
+		}
+	}
+	const disk = new SlowScanDisk();
+	const net = new Http(url, vault, token);
+	engine = new Engine(disk, disk, net);
+
+	disk.write("01-first.md", "first");
+	disk.write("02-target.md", "preserve-identity");
+	await engine.sync();
+	const initialLog = await a.net.changes(0);
+	const initialEntry = initialLog.find((e) => e.path === "02-target.md");
+	if (!initialEntry) throw Error("Missing initial entry");
+	const originalFileId = initialEntry.file;
+
+	// Trigger next sync where rename happens mid-scan:
+	hooked = true;
+	await engine.sync();
+	await renameDone;
+	await engine.sync();
+
+	// Original File ID was deleted (hash: null) and "02-renamed.md" got a brand-new File ID!
+	const finalLog = await a.net.changes(0);
+	const deleteEvent = finalLog.find(
+		(e) => e.file === originalFileId && e.hash === null,
+	);
+	const recreatedEvent = finalLog.find((e) => e.path === "02-renamed.md");
+	expect(deleteEvent).toBeTruthy();
+	expect(recreatedEvent?.file).not.toBe(originalFileId);
+});
+
+test("[AUDIT REPRO H-4] local path swap deadlocks permanently; offline delete+rename wedges; out-of-order seq fabricates bogus conflict", async () => {
+	// Part A: Local swap a.md <-> b.md before sync() deadlocks forever with Path collision.
+	{
+		const { a } = await createVaultPair();
+		a.disk.write("a.md", "alpha");
+		a.disk.write("b.md", "beta");
+		await a.sync();
+
+		a.disk.write("a.md", "beta");
+		a.disk.write("b.md", "alpha");
+		await a.engine.rename("a.md", "tmp.md");
+		await a.engine.rename("b.md", "a.md");
+		await a.engine.rename("tmp.md", "b.md");
+
+		await expect(a.sync()).rejects.toThrow("Path collision: a.md, b.md");
+		// Does NOT self-heal on subsequent retries!
+		await expect(a.sync()).rejects.toThrow("Path collision: a.md, b.md");
+	}
+
+	// Part B: Offline delete of a.md + rename of b.md -> a.md hijacks File ID and wedges on 2nd sync.
+	{
+		const { a } = await createVaultPair();
+		a.disk.write("a.md", "old-a");
+		a.disk.write("b.md", "from-b");
+		await a.sync();
+
+		a.net.offline = true;
+		a.disk.files.delete("a.md");
+		await expect(a.sync()).rejects.toThrow("offline"); // Queues tombstone for F1 ("a.md")
+
+		// Still offline, user renames b.md (F2) -> a.md:
+		a.disk.files.delete("b.md");
+		a.disk.write("a.md", "from-b");
+		await a.engine.rename("b.md", "a.md");
+
+		a.net.offline = false;
+		await a.sync(); // Sends F2's bytes under F1's ID, leaving "b.md" alive on server!
+		await expect(a.sync()).rejects.toThrow("Path collision: a.md");
+	}
+
+	// Part C: Remote rename b.md -> c.md, a.md -> b.md, then edit c.md (pushing F2.seq > F1.seq)
+	// fabricates a bogus conflict on untouched peer B and breaks keepBoth()!
+	{
+		const { a, b } = await createVaultPair();
+		a.disk.write("a.md", "hello");
+		a.disk.write("b.md", "world");
+		await a.sync();
+		await b.sync();
+
+		// On A while B is offline:
+		a.disk.files.delete("b.md");
+		a.disk.write("c.md", "world");
+		await a.engine.rename("b.md", "c.md");
+		await a.sync();
+
+		a.disk.files.delete("a.md");
+		a.disk.write("b.md", "hello");
+		await a.engine.rename("a.md", "b.md");
+		await a.sync();
+
+		a.disk.write("c.md", "world-v2");
+		await a.sync();
+
+		// B made ZERO local edits, yet gets a bogus conflict, first keepBoth() throws "Conflict has changed",
+		// and second keepBoth() pollutes all devices with a spurious duplicate "a (conflict ...).md"!
+		const [cFirst] = await b.sync();
+		if (!cFirst) throw Error("Expected bogus conflict");
+		await expect(b.engine.keepBoth(cFirst)).rejects.toThrow(
+			"Conflict has changed",
+		);
+		const [cSecond] = await b.sync();
+		if (!cSecond) throw Error("Expected mutated bogus conflict");
+		await b.engine.keepBoth(cSecond);
+		await b.sync();
+		await a.sync();
+		const finalPaths = (await a.disk.list()).sort();
+		expect(finalPaths).toHaveLength(3);
+		expect(finalPaths.includes("b.md")).toBe(true);
+		expect(finalPaths.includes("c.md")).toBe(true);
+		expect(finalPaths.some((p) => p.startsWith("a (conflict "))).toBe(true);
+	}
+});
+
+test("[AUDIT REPRO H-5] VaultFiles fails on case-only rename, UTF-8 BOM Markdown edit, empty-folder->file replacement, and retargets live TFile to .vaultsync-recovery", async () => {
+	const vRoot = await mkdtemp(join(dir, "obsidian-vault-"));
+	const { vault: obsVault, files } = createMockObsidianVault(vRoot, true);
+	const vf = new VaultFiles(obsVault);
+
+	// 1. Case-only difference on Windows/macOS wedges VaultFiles.read() with "文件未就绪":
+	if (process.platform === "win32" || process.platform === "darwin") {
+		await vf.replace("Note.md", null, bytes("text"));
+		await expect(vf.read("note.md")).rejects.toThrow("文件未就绪 note.md");
+	}
+
+	// 2. UTF-8 BOM Markdown file fails VaultFiles.replace() permanently with "编辑冲突":
+	const bomBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes("hello bom")]);
+	await vf.replace("bom.md", null, bomBytes);
+	const bomHash = await sha(bomBytes);
+	await expect(vf.replace("bom.md", bomHash, bytes("updated"))).rejects.toThrow(
+		"编辑冲突",
+	);
+
+	// 3. Deleting/moving a .md file mutates live TFile.path into hidden ".vaultsync-recovery/..."
+	// (hijacking any open Obsidian MarkdownView tab to write into an unsynced hidden folder)
+	// AND leaves empty parent TFolder behind, wedging subsequent file creation at "dir"!
+	await vf.replace("dir/open.md", null, bytes("active note"));
+	const openTFile = files.get("dir/open.md");
+	if (!openTFile) throw Error("Missing TFile");
+	const openHash = await sha(bytes("active note"));
+	await vf.replace("dir/open.md", openHash, null);
+	expect(openTFile.path.startsWith(".vaultsync-recovery/")).toBe(true);
+	await expect(vf.replace("dir", null, bytes("now a file"))).rejects.toThrow(
+		"路径已占用 dir",
+	);
+});
+
+test("[AUDIT REPRO M-1] server rollback at cursor=0 undetected across files; WS failure causes 2s full-scan storm; CJK long filename fails keepBoth()", async () => {
+	// 1. Server rollback at cursor=0 missed when different file takes seq=1:
+	{
+		const { a } = await createVaultPair();
+		a.disk.write("mine.md", "secret");
+		await a.sync(); // cursor stays 0, s.heads[F1].seq === 1!
+		const stateBefore = await a.disk.load();
+		expect(stateBefore?.cursor).toBe(0);
+
+		// Simulate server restored to empty state where another device committed F2 at seq=1:
+		const { a: freshServerPeer, vault: v2 } = await createVaultPair();
+		freshServerPeer.disk.write("other.md", "other");
+		await freshServerPeer.sync();
+		const swappedNet = new Http(url, v2, freshServerPeer.token);
+		const aReconnected = new Engine(a.disk, a.disk, swappedNet);
+
+		// Does NOT throw "Server history changed" or "Server history truncated"!
+		expect(await aReconnected.sync()).toHaveLength(0);
+		// "mine.md" was never uploaded to the restored server despite existing locally!
+		const serverRows = await swappedNet.changes(0);
+		expect(serverRows.map((r) => r.path)).toEqual(["other.md"]);
+	}
+
+	// 2. WebSocket immediate close while HTTP succeeds causes repeated 2000ms wakeup loop:
+	{
+		const { a } = await createVaultPair();
+		let subscribeCount = 0;
+		const wsBrokenNet: typeof a.net = Object.create(a.net);
+		wsBrokenNet.subscribe = (_wake, closed) => {
+			subscribeCount++;
+			setTimeout(closed, 5);
+			return () => {};
+		};
+		const timers: number[] = [];
+		const origSetTimeout = globalThis.setTimeout;
+		const loop = new Loop(a.engine, wsBrokenNet, () => {});
+		const origWake = loop.wake;
+		loop.wake = (delay = 180) => {
+			timers.push(delay);
+			return origWake(delay);
+		};
+		try {
+			loop.wake(0);
+			await new Promise((r) => origSetTimeout(r, 80));
+			expect(subscribeCount).toBeGreaterThanOrEqual(1);
+			// Schedules 2000ms retry instead of 30000ms despite 0 HTTP failures:
+			expect(timers).toContain(2000);
+		} finally {
+			await loop.stop();
+		}
+	}
+
+	// 3. Valid 80-CJK-character filename (243 UTF-8 bytes <= 255) permanently fails keepBoth():
+	{
+		const { a, b } = await createVaultPair();
+		const longCjkName = `${"测".repeat(80)}.md`; // 243 bytes UTF-8, completely valid!
+		expect(validPath(longCjkName)).toBe(true);
+		a.disk.write(longCjkName, "A");
+		b.disk.write(longCjkName, "B");
+		await a.sync();
+		const [conflict] = await b.sync();
+		if (!conflict) throw Error("Expected conflict");
+		await expect(b.engine.keepBoth(conflict)).rejects.toThrow(
+			"Cannot allocate conflict path",
+		);
+	}
+});
+
+test("[AUDIT REPRO H-6] Index O(N^2) Base64 write amplification, first-slot torn write bricking, and rename() double-prefix corruption", async () => {
+	// 1. N=10 files of 64 KiB (640 KiB total) cause >9.5 MiB of Index JSON writes + >9.5 MiB of read-backs (>15x amplification at N=10, scaling as O(N^2)):
+	{
+		const { vault, joinToken } = await createVaultPair();
+		const { token } = await new Http(url, vault, joinToken).register();
+		const net = new Http(url, vault, token);
+		const disk = new Disk();
+		const storeMap = new Map<string, string>();
+		let bytesWritten = 0;
+		let bytesRead = 0;
+		let writeCount = 0;
+		const adapter: Partial<DataAdapter> = {
+			async exists(p: string) {
+				return storeMap.has(p);
+			},
+			async read(p: string) {
+				const v = storeMap.get(p) ?? "";
+				bytesRead += v.length;
+				return v;
+			},
+			async write(p: string, data: string) {
+				writeCount++;
+				bytesWritten += data.length;
+				storeMap.set(p, data);
+			},
+		};
+		const index = new Index(adapter as DataAdapter, "idx-");
+		const engine = new Engine(disk, index, net);
+		const rawTotal = 10 * 65536;
+		for (let i = 0; i < 10; i++) {
+			const buf = new Uint8Array(65536);
+			buf.fill(i + 1);
+			disk.files.set(`att-${i}.bin`, buf);
+		}
+		await engine.sync();
+		// 1 scan save + 2 saves per file (flight + ack) = 21 full-state Base64 serializations!
+		expect(writeCount).toBe(21);
+		expect(bytesWritten).toBeGreaterThan(rawTotal * 14);
+		expect(bytesRead).toBeGreaterThan(rawTotal * 14);
+	}
+
+	// 2. Torn write on very first Index.save() (slot 1 partial, slot 0 absent) permanently bricks load():
+	{
+		const brokenMap = new Map<string, string>([["fresh-1", '{"generation":1']]);
+		const adapter: Partial<DataAdapter> = {
+			async exists(p: string) {
+				return brokenMap.has(p);
+			},
+			async read(p: string) {
+				return brokenMap.get(p) ?? "";
+			},
+		};
+		const index = new Index(adapter as DataAdapter, "fresh-");
+		await expect(index.load()).rejects.toThrow("同步索引损坏");
+	}
+
+	// 3. Engine.rename() double-applies prefix replacement when file is in both s.base and s.queue:
+	{
+		const { a } = await createVaultPair();
+		a.disk.write("notes", "v1");
+		await a.sync(); // In s.base
+
+		a.net.offline = true;
+		a.disk.write("notes", "v2");
+		await expect(a.sync()).rejects.toThrow("offline"); // Now in BOTH s.base and s.queue!
+
+		await a.engine.rename("notes", "notes/index.md");
+		const state = await a.disk.load();
+		const fileId = state ? Object.keys(state.base)[0] : undefined;
+		if (!state || !fileId) throw Error("Missing state");
+		// Corrupted twice into "notes/index.md/index.md"!
+		expect(state.moves[fileId]).toBe("notes/index.md/index.md");
+	}
+});

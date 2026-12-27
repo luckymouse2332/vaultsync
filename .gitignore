@@ -1,0 +1,56 @@
+# Dependencies and generated output
+node_modules/
+target/
+dist/
+.pnpm-store/
+.cache/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Local configuration, credentials and private key material
+.env
+.env.*
+!.env.example
+.npmrc
+.netrc
+.cargo/credentials*
+secrets/
+credentials.json
+secrets.json
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+id_rsa
+id_ed25519
+
+# Vaults, plugin state, databases and recovery artifacts
+data/
+.obsidian/
+.vaultsync-recovery/
+vaultsync-move-*.tmp
+data.json
+index-*-blob-*
+index-*-log[0-9]*
+index-*-tip[01]
+index-*-initialized
+index-*-retired
+index-*-0
+index-*-1
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Local test residue, logs and editor backups
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!apps/
+!apps/server/
+!apps/server/**
+!deploy/
+!deploy/Dockerfile

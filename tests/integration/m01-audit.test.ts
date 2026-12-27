@@ -1,0 +1,547 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rename as fsRename,
+	rm,
+	rmdir,
+	stat,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { once } from "node:events";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import type {
+	DataAdapter,
+	TFile as TFileType,
+	TFolder as TFolderType,
+	Vault,
+} from "obsidian";
+
+const { MockTFile, MockTFolder } = vi.hoisted(() => ({
+	MockTFile: class TFile {
+		path = "";
+		name = "";
+		basename = "";
+		extension = "";
+		stat = { ctime: 0, mtime: 0, size: 0 };
+	},
+	MockTFolder: class TFolder {
+		path = "";
+		name = "";
+		children: unknown[] = [];
+	},
+}));
+vi.mock("obsidian", () => ({ TFile: MockTFile, TFolder: MockTFolder }));
+
+import { Index, VaultFiles } from "../../apps/obsidian-plugin/src/storage";
+import { historyRevision, sha } from "../../packages/protocol/src";
+import { Engine, Http, initial } from "../../packages/sync-core/src";
+import { bytes, client, Disk, Link } from "../simulation/client";
+
+const secret = crypto.randomUUID();
+let child: ChildProcess;
+let dir: string;
+let url: string;
+
+async function startServer() {
+	child = spawn(
+		`target/debug/vaultsync${process.platform === "win32" ? ".exe" : ""}`,
+		[],
+		{
+			env: {
+				...process.env,
+				VAULTSYNC_ADMIN: secret,
+				VAULTSYNC_DB: join(dir, "m01-audit.sqlite"),
+				VAULTSYNC_ADDR: "127.0.0.1:0",
+			},
+			stdio: ["ignore", "pipe", "inherit"],
+		},
+	);
+	if (!child.stdout) throw Error("Missing stdout");
+	const [out] = await Promise.race([
+		once(child.stdout, "data"),
+		once(child, "exit").then(() => {
+			throw Error("server exited");
+		}),
+	]);
+	child.stdout.resume();
+	const firstLine = out.toString().split("\n")[0] ?? "{}";
+	url = `http://${JSON.parse(firstLine).fields.address}`;
+	expect((await fetch(`${url}/health`)).ok).toBe(true);
+}
+
+beforeAll(async () => {
+	dir = await mkdtemp(join(tmpdir(), "vaultsync-m01-audit-"));
+	await startServer();
+});
+
+afterAll(async () => {
+	if (child?.exitCode === null && child.signalCode === null) {
+		const done = once(child, "exit");
+		child.kill("SIGKILL");
+		await done;
+	}
+	await rm(dir, { recursive: true, force: true });
+});
+
+async function createPair() {
+	const res = await fetch(`${url}/v1/vaults`, {
+		method: "POST",
+		headers: { Authorization: `Bearer ${secret}` },
+	});
+	expect(res.status).toBe(200);
+	const { vault, join: joinToken } = (await res.json()) as {
+		vault: string;
+		join: string;
+	};
+	return {
+		a: await client(url, vault, joinToken),
+		b: await client(url, vault, joinToken),
+		vault,
+		joinToken,
+	};
+}
+
+function createRealBackedObsidianVault(root: string) {
+	const files = new Map<string, TFileType>();
+	const folders = new Map<string, TFolderType>();
+	const makeTFile = (p: string, size: number): TFileType => {
+		const f = new MockTFile() as unknown as TFileType;
+		const base = p.split("/").pop() ?? p;
+		const dot = base.lastIndexOf(".");
+		f.path = p;
+		f.name = base;
+		f.basename = dot > 0 ? base.slice(0, dot) : base;
+		f.extension = dot > 0 ? base.slice(dot + 1) : "";
+		f.stat = { ctime: 0, mtime: 0, size };
+		return f;
+	};
+	const makeTFolder = (p: string): TFolderType => {
+		const f = new MockTFolder() as unknown as TFolderType;
+		f.path = p;
+		f.name = p.split("/").pop() ?? p;
+		f.children = [];
+		return f;
+	};
+	const adapter: Partial<DataAdapter> = {
+		async list(p) {
+			const entries = await readdir(join(root, p), { withFileTypes: true });
+			return {
+				files: entries
+					.filter((e) => e.isFile())
+					.map((e) => (p ? `${p}/${e.name}` : e.name)),
+				folders: entries
+					.filter((e) => e.isDirectory())
+					.map((e) => (p ? `${p}/${e.name}` : e.name)),
+			};
+		},
+		async stat(p) {
+			const s = await stat(join(root, p));
+			return {
+				type: s.isDirectory() ? "folder" : "file",
+				ctime: s.ctimeMs,
+				mtime: s.mtimeMs,
+				size: s.size,
+			};
+		},
+		async rmdir(p, recursive) {
+			expect(recursive).toBe(false);
+			await rmdir(join(root, p));
+			folders.delete(p);
+		},
+		async remove(p) {
+			await unlink(join(root, p));
+		},
+		async writeBinary(p, b) {
+			const full = join(root, p);
+			await mkdir(dirname(full), { recursive: true });
+			await writeFile(full, new Uint8Array(b));
+		},
+		async exists(p: string, sensitive?: boolean) {
+			const full = join(root, p);
+			try {
+				await stat(full);
+			} catch {
+				return false;
+			}
+			if (!sensitive) return true;
+			const parent = dirname(full);
+			const base = p.split("/").pop() ?? p;
+			return (await readdir(parent)).includes(base);
+		},
+		async mkdir(p: string) {
+			await mkdir(join(root, p), { recursive: true });
+		},
+		async write(p: string, data: string) {
+			const full = join(root, p);
+			await mkdir(dirname(full), { recursive: true });
+			await writeFile(full, data, "utf8");
+		},
+		async read(p: string) {
+			return readFile(join(root, p), "utf8");
+		},
+		async readBinary(p: string) {
+			const buf = await readFile(join(root, p));
+			return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+		},
+		async rename(from: string, to: string) {
+			const dst = join(root, to);
+			await mkdir(dirname(dst), { recursive: true });
+			await fsRename(join(root, from), dst);
+		},
+	};
+	const vault: Partial<Vault> = {
+		adapter: adapter as DataAdapter,
+		getAllLoadedFiles() {
+			return [...files.values(), ...folders.values()];
+		},
+		getFiles() {
+			return [...files.values()].filter(
+				(f) => !f.path.split("/").some((s) => s.startsWith(".")),
+			);
+		},
+		getAbstractFileByPath(p: string) {
+			return files.get(p) ?? folders.get(p) ?? null;
+		},
+		async readBinary(file: TFileType) {
+			return (adapter.readBinary as (p: string) => Promise<ArrayBuffer>)(
+				file.path,
+			);
+		},
+		async createFolder(p: string) {
+			await mkdir(join(root, p));
+			const folder = makeTFolder(p);
+			folders.set(p, folder);
+			return folder;
+		},
+		async createBinary(p: string, data: ArrayBuffer) {
+			const full = join(root, p);
+			await writeFile(full, new Uint8Array(data));
+			const tf = makeTFile(p, data.byteLength);
+			files.set(p, tf);
+			return tf;
+		},
+		async modifyBinary(file: TFileType, data: ArrayBuffer) {
+			await writeFile(join(root, file.path), new Uint8Array(data));
+			file.stat.size = data.byteLength;
+		},
+		async delete(file) {
+			await unlink(join(root, file.path));
+			files.delete(file.path);
+		},
+		async rename(file, newPath: string) {
+			await (adapter.rename as (a: string, b: string) => Promise<void>)(
+				file.path,
+				newPath,
+			);
+			files.delete(file.path);
+			file.path = newPath;
+			if (!newPath.split("/").some((s) => s.startsWith(".")))
+				files.set(newPath, file as TFileType);
+		},
+		async process(file: TFileType, fn: (data: string) => string) {
+			const current = (
+				await (adapter.read as (p: string) => Promise<string>)(file.path)
+			).replace(/^\uFEFF/, "");
+			const next = fn(current);
+			await writeFile(join(root, file.path), next, "utf8");
+			file.stat.size = Buffer.byteLength(next);
+			return next;
+		},
+	};
+	return { vault: vault as Vault, adapter: adapter as DataAdapter, files };
+}
+
+test("[M0.1 AUDIT H-1] nextGroup bundles new file (base: null) with move cycle into /v2/moves, causing permanent 409 Conflict deadlock", async () => {
+	const { a } = await createPair();
+	// Initial synced files: "dir" (file) and "other" (file).
+	a.disk.write("dir", "one");
+	a.disk.write("other", "two");
+	await a.sync();
+
+	// Refactor before sync: "dir" -> "other", "other" -> "dir/old.md", PLUS create new file "dir/00-new.md".
+	// Insert "dir/00-new.md" first in disk map so scan() queues it before "dir/old.md" and "other".
+	a.disk.files.clear();
+	a.disk.write("dir/00-new.md", "brand-new");
+	a.disk.write("dir/old.md", "two");
+	a.disk.write("other", "one");
+	await a.engine.rename("dir", "tmp-swap");
+	await a.engine.rename("other", "dir/old.md");
+	await a.engine.rename("tmp-swap", "other");
+
+	// nextGroup computes reachable closure {dir/00-new.md, other, dir/old.md} and posts all 3 to /v2/moves.
+	// Server rejects base:null inside /v2/moves with 409 Conflict, deadlocking all 3 files forever!
+	await a.sync();
+	expect(a.engine.problems["/dir/00-new.md"]).toContain("路径被占用");
+	expect(a.engine.problems["/dir/old.md"]).toContain("路径被占用");
+	expect(a.engine.problems["/other"]).toContain("路径被占用");
+
+	// Retrying sync() never self-heals: server log still only has the initial 2 revisions!
+	await a.sync();
+	expect(Object.keys(a.engine.problems)).toHaveLength(3);
+	expect(await a.net.changes(0)).toHaveLength(2);
+});
+
+test("[M0.1 AUDIT H-2] interrupted single-file download followed by offline local edit traps file in s.held forever instead of creating a Conflict", async () => {
+	const { a, vault, joinToken } = await createPair();
+	a.disk.write("doc.md", "v1");
+	await a.sync();
+
+	const { token: bToken } = await new Http(url, vault, joinToken).register();
+	const bDisk = new Disk();
+	let dropNextDownload = false;
+	class DropGetLink extends Link {
+		override async get(hash: string) {
+			if (dropNextDownload) {
+				dropNextDownload = false;
+				throw Error("network lost during attachment download");
+			}
+			return super.get(hash);
+		}
+	}
+	const bNet = new DropGetLink(url, vault, bToken);
+	let bEngine = new Engine(bDisk, bDisk, bNet);
+	await bEngine.sync();
+
+	// Remote updates doc.md -> v2-remote; B starts downloading, persists plan.started=true, then loses network!
+	a.disk.write("doc.md", "v2-remote");
+	await a.sync();
+	dropNextDownload = true;
+	await expect(bEngine.sync()).rejects.toThrow("network lost");
+
+	// While offline, user edits doc.md locally -> v2-local!
+	bDisk.write("doc.md", "v2-local");
+
+	// B reconnects and syncs: recovery=true traps the 0-progress replace plan in s.held[file] forever!
+	bEngine = new Engine(bDisk, bDisk, bNet);
+	const conflicts1 = await bEngine.sync();
+	expect(conflicts1).toHaveLength(0);
+	expect(bEngine.problems["/doc.md"]).toContain("文件或路径占用已更改");
+
+	// Subsequent syncs never convert it to a Conflict (keepBoth unavailable, permanently stuck in s.held)!
+	const conflicts2 = await bEngine.sync();
+	expect(conflicts2).toHaveLength(0);
+	expect(bEngine.problems["/doc.md"]).toContain("文件或路径占用已更改");
+});
+
+test("[M0.1 AUDIT H-3] case-aliased parent folder in VaultFiles permanently wedges keepBoth() with '文件名拼写已变化'", async () => {
+	if (process.platform !== "win32" && process.platform !== "darwin") return;
+	const { a, vault, joinToken } = await createPair();
+	const bRoot = await mkdtemp(join(dir, "vf-case-"));
+	const { vault: obsVault, adapter } = createRealBackedObsidianVault(bRoot);
+	const { token: bToken } = await new Http(url, vault, joinToken).register();
+	const vf = new VaultFiles(obsVault);
+	const idx = new Index(adapter, ".obsidian/plugins/vaultsync/idx-", undefined);
+	const bNet = new Http(url, vault, bToken);
+	const bEngine = new Engine(vf, idx, bNet);
+
+	// B already has uppercase folder "Notes/local.md"; A creates lowercase "notes/a.md".
+	await vf.replace("Notes/local.md", null, bytes("keep-folder"));
+	a.disk.write("notes/a.md", "base");
+	await a.sync();
+	await bEngine.sync();
+
+	// B stored physical path s.locations[F1] === "Notes/a.md" while s.base[F1].path === "notes/a.md".
+	const loaded = await idx.load();
+	const trackedId =
+		Object.keys(loaded?.base ?? {}).find(
+			(k) => loaded?.base[k]?.path === "notes/a.md",
+		) ?? "";
+	expect(loaded?.locations).toEqual({ [trackedId]: "Notes/a.md" });
+
+	// Concurrent edits on both A ("notes/a.md") and B ("Notes/a.md"):
+	a.disk.write("notes/a.md", "remote-edit");
+	await a.sync();
+	const tfile = obsVault.getAbstractFileByPath("Notes/a.md") as TFileType;
+	await obsVault.process(tfile, () => "local-edit");
+
+	const [conflict] = await bEngine.sync();
+	if (!conflict) throw Error("Expected conflict");
+
+	// Clicking keepBoth() ignores s.locations[F1], calls VaultFiles.replace("notes/a.md"),
+	// hits file.path ("Notes/a.md") !== "notes/a.md", and traps F1 in s.held forever!
+	await bEngine.keepBoth(conflict);
+	expect(bEngine.problems["/notes/a.md"]).toContain("文件名拼写已变化");
+	await bEngine.sync();
+	expect(bEngine.problems["/notes/a.md"]).toContain("文件名拼写已变化");
+});
+
+test("[M0.1 AUDIT H-4] Index bricks vault on clean process exit between logN and tip write, and fails M0 migration if one M0 slot was torn", async () => {
+	// Part A: Intact checkpoint at n=1 (tip1 + log1), clean process exit right after writing log2 (before tip0):
+	{
+		const map = new Map<string, string>();
+		const io: Partial<DataAdapter> = {
+			async exists(p) {
+				return map.has(p);
+			},
+			async read(p) {
+				return map.get(p) ?? "";
+			},
+			async write(p, d) {
+				map.set(p, d);
+			},
+		};
+		const j1 = new Index(io as DataAdapter, "p/i-");
+		const s1 = initial();
+		s1.cursor = 1;
+		await j1.save(s1); // Writes initialized, log1, tip1
+
+		let stopBeforeTip0 = false;
+		io.write = async (p, d) => {
+			if (stopBeforeTip0 && p.endsWith("tip0"))
+				throw Error("SIGKILL before tip0 write");
+			map.set(p, d);
+		};
+		stopBeforeTip0 = true;
+		const s2 = structuredClone(s1);
+		s2.cursor = 2;
+		await expect(j1.save(s2)).rejects.toThrow("SIGKILL before tip0 write");
+
+		// Even though tip1 + log1 are 100% checksum-valid and save(s2) never resolved, cold boot bricks the vault!
+		const jCold = new Index(io as DataAdapter, "p/i-");
+		await expect(jCold.load()).rejects.toThrow("同步索引损坏");
+	}
+
+	// Part B: M0 vault with valid slot "0" (gen 2) and torn slot "1" (gen 3 torn) — valid in M0, bricks in M0.1 migrate():
+	{
+		const map = new Map<string, string>();
+		const legacyBody = JSON.stringify({ ...initial(), version: 1, cursor: 5 });
+		const legacyDigest = await sha(bytes(`2:${legacyBody}`));
+		map.set(
+			"m-0",
+			JSON.stringify({ generation: 2, body: legacyBody, digest: legacyDigest }),
+		);
+		map.set("m-1", '{"generation":3,"body":"torn');
+		const io: Partial<DataAdapter> = {
+			async exists(p) {
+				return map.has(p);
+			},
+			async read(p) {
+				return map.get(p) ?? "";
+			},
+			async write(p, d) {
+				map.set(p, d);
+			},
+		};
+		await expect(new Index(io as DataAdapter, "m-").load()).rejects.toThrow(
+			"同步索引损坏",
+		);
+	}
+});
+
+test("[M0.1 AUDIT M-1] keepBoth() on case-differing remote rename collision ('old.md' -> 'New.md' vs local 'new.md') resurrects zombie 'old.md' across all devices", async () => {
+	const { a, b } = await createPair();
+	a.disk.write("old.md", "original");
+	await a.sync();
+	await b.sync();
+
+	// B creates untracked "new.md" (lowercase); A renames "old.md" -> "New.md" (uppercase N).
+	b.disk.write("new.md", "independent");
+	a.disk.files.delete("old.md");
+	a.disk.write("New.md", "remote-renamed");
+	await a.engine.rename("old.md", "New.md");
+	await a.sync();
+
+	const [conflict] = await b.sync();
+	if (!conflict) throw Error("Expected conflict");
+
+	// finish() checks remote.path === path ("New.md" === "new.md" -> false!), forgetting to delete "old.md",
+	// and the trailing cycle() uploads stranded "old.md" as a brand-new File ID back to A!
+	await b.engine.keepBoth(conflict);
+	await a.sync();
+	expect((await a.disk.list()).includes("old.md")).toBe(true);
+	expect(a.disk.files.size).toBe(3);
+});
+
+test("[M0.1 AUDIT M-2] incremental scan(false) drops dirty flag after one transient read error and falsely reports clean sync", async () => {
+	const { a } = await createPair();
+	a.disk.write("note.md", "v1");
+	await a.engine.sync(true); // Initial full scan (sets this.full = false)
+
+	// User edits note.md and triggers dirty mark, but first incremental read encounters a transient lock/error:
+	a.disk.write("note.md", "v2-unsynced");
+	a.engine.changed("note.md");
+	let failOnce = true;
+	const origRead = a.disk.read.bind(a.disk);
+	a.disk.read = async (p) => {
+		if (failOnce && p === "note.md") {
+			failOnce = false;
+			throw Error("EBUSY transient lock");
+		}
+		return origRead(p);
+	};
+
+	await a.engine.sync(false);
+	expect(a.engine.problems["/note.md"]).toContain("EBUSY");
+
+	// Next 30s incremental poll (sync(false)): clears problems, skips note.md because dirty was already emptied,
+	// reports 0 problems and 0 conflicts while "v2-unsynced" was never uploaded!
+	expect(await a.engine.sync(false)).toHaveLength(0);
+	expect(a.engine.problems).toEqual({});
+	const log = await a.net.changes(0);
+	expect(log).toHaveLength(1);
+});
+
+test("[M0.1 AUDIT M-3] VaultFiles fails on nested empty subfolders & torn backup copy; legacy FEFF tombstone never clears problem warning", async () => {
+	const root = await mkdtemp(join(dir, "vf-m3-"));
+	const { vault: obsVault, adapter } = createRealBackedObsidianVault(root);
+	const vf = new VaultFiles(obsVault);
+
+	// 1. Deleting "Project/Sub/note.md" leaves empty "Project/Sub" inside "Project",
+	// permanently blocking subsequent file creation at "Project" with "目录仍有内容 Project":
+	await vf.replace("Project/Sub/note.md", null, bytes("leaf"));
+	await vf.replace("Project/Sub/note.md", await sha(bytes("leaf")), null);
+	await expect(
+		vf.replace("Project", null, bytes("now-a-file")),
+	).rejects.toThrow("目录仍有内容 Project");
+
+	// 2. A partial/corrupt backup file in .vaultsync-recovery permanently blocks updating the live file:
+	await vf.replace("doc.bin", null, bytes("v1"));
+	const h1 = await sha(bytes("v1"));
+	const meta = JSON.stringify({ path: "doc.bin", hash: h1 });
+	const backupDest = `.vaultsync-recovery/${await sha(bytes(meta))}.bin`;
+	await adapter.mkdir(".vaultsync-recovery");
+	await adapter.write(`${backupDest}.json`, meta);
+	await adapter.writeBinary(backupDest, new Uint8Array([9, 9]).buffer);
+	await expect(vf.replace("doc.bin", h1, bytes("v2"))).rejects.toThrow(
+		"恢复副本损坏",
+	);
+
+	// 3. Legacy FEFF path followed by its own tombstone still reports "旧日志路径隔离" in engine.problems forever:
+	const badId = crypto.randomUUID();
+	const oldRev = historyRevision({
+		v: 1,
+		op: crypto.randomUUID(),
+		file: badId,
+		path: "CON\uFEFF.txt",
+		hash: h1,
+		base: null,
+		seq: 1,
+		rev: crypto.randomUUID(),
+		device: crypto.randomUUID(),
+	});
+	const tombRev = historyRevision({
+		...oldRev,
+		op: crypto.randomUUID(),
+		hash: null,
+		base: oldRev.rev,
+		seq: 2,
+		rev: crypto.randomUUID(),
+	});
+	const disk = new Disk();
+	const engine = new Engine(disk, disk, {
+		changes: async (after) => [oldRev, tombRev].filter((e) => e.seq > after),
+		moves: async () => [],
+		submit: async () => tombRev,
+		put: async () => {},
+		get: async () => bytes("v1"),
+		subscribe: () => () => {},
+	});
+	await engine.sync();
+	expect(engine.problems["/CON\uFEFF.txt"]).toBe("旧日志路径隔离");
+});

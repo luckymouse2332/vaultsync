@@ -1,0 +1,10 @@
+{
+	"name": "@vaultsync/obsidian-plugin",
+	"private": true,
+	"type": "module",
+	"exports": "./src/index.ts",
+	"dependencies": {
+		"@vaultsync/sync-core": "workspace:*",
+		"@vaultsync/protocol": "workspace:*"
+	}
+}

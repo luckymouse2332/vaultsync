@@ -1,0 +1,2 @@
+# Preserve the byte-level fingerprint of the original audit archive on Windows.
+docs/audit/audit.test.ts.txt -text

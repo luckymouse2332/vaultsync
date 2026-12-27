@@ -1,0 +1,54 @@
+{
+	"valid": [
+		"笔记/夏天.md",
+		"📁/café.bin",
+		"file",
+		"汉字/a b",
+		"👩‍💻.md",
+		"x﻿.txt",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界"
+	],
+	"invalid": [
+		"",
+		"/x",
+		"a/../b",
+		"a//b",
+		"a/./b",
+		"a\\b",
+		".obsidian/file",
+		"a/.git/config",
+		"C:/evil",
+		"CON.txt",
+		"x/NUL",
+		"a.",
+		"b ",
+		"a\u0000",
+		"x?",
+		"café.md",
+		"foo/",
+		"CON﻿.txt",
+		"NUL﻿.md",
+		"aux .txt",
+		"COM².txt",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界"
+	],
+	"empty": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	"event": {
+		"v": 1,
+		"op": "daff534d-40c2-47f8-93a6-250bb3a650e3",
+		"file": "80c7c918-e5bd-48db-8025-4f89ff6ee9ed",
+		"path": "笔记/夏天.md",
+		"base": null,
+		"hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"seq": 1,
+		"rev": "40b42ca8-1124-4f89-b2e6-6d583601578a",
+		"device": "32b0c8e1-aa1c-42c1-bd13-670555d71829"
+	},
+	"group": {
+		"id": "daff534d-40c2-47f8-93a6-250bb3a650e3",
+		"index": 0,
+		"size": 2
+	}
+}

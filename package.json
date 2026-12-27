@@ -1,0 +1,21 @@
+{
+  "name": "vaultsync",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "biome lint apps packages tests",
+    "format": "biome format --write apps packages tests",
+    "test": "vitest run",
+    "build": "node apps/obsidian-plugin/build.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.0",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.27.0",
+    "typescript": "~5.9.3",
+    "vitest": "^4.0.0",
+    "obsidian": "^1.10.0"
+  }
+}

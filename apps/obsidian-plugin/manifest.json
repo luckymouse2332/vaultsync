@@ -1,0 +1,9 @@
+{
+	"id": "vaultsync",
+	"name": "VaultSync",
+	"version": "0.1.0",
+	"minAppVersion": "1.7.2",
+	"description": "Sync notes and attachments through your own VaultSync server.",
+	"author": "VaultSync contributors",
+	"isDesktopOnly": false
+}
