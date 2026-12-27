@@ -23,6 +23,12 @@ export function overlaps(a: string, b: string) {
 		y = pathKey(b);
 	return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
 }
+// A different protocol spelling may itself be a requested rename.
+export function localPath(s: State, file: string, path: string) {
+	return s.base[file]?.path === path && !s.moves[file]
+		? (s.locations[file] ?? path)
+		: path;
+}
 export function owners(s: State) {
 	const live = new Map<string, string>();
 	for (const [f, b] of Object.entries(s.base))

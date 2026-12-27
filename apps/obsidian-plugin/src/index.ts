@@ -16,7 +16,7 @@ import {
 	type RequestFn,
 } from "@vaultsync/sync-core";
 import { Index, VaultFiles } from "./storage";
-import { sha } from "@vaultsync/protocol";
+import { sha, pathKey } from "@vaultsync/protocol";
 
 interface Settings {
 	url: string;
@@ -172,7 +172,11 @@ export default class VaultSync extends Plugin {
 		this.files = new VaultFiles(this.app.vault, (p) => {
 			let open = false;
 			this.app.workspace.iterateAllLeaves((leaf) => {
-				if (leaf.view instanceof FileView && leaf.view.file?.path === p)
+				if (
+					leaf.view instanceof FileView &&
+					leaf.view.file &&
+					pathKey(leaf.view.file.path) === pathKey(p)
+				)
 					open = true;
 			});
 			return open;

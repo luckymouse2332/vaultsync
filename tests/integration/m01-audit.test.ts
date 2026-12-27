@@ -331,13 +331,13 @@ test("[M0.1 AUDIT H-2] interrupted single-file download followed by offline loca
 	expect(bEngine.problems["/doc.md"]).toContain("文件或路径占用已更改");
 });
 
-test("[M0.1 AUDIT H-3] case-aliased parent folder in VaultFiles permanently wedges keepBoth() with '文件名拼写已变化'", async () => {
-	if (process.platform !== "win32" && process.platform !== "darwin") return;
+test("[M0.1 H-3] physical parent spelling survives conflict resolution", async () => {
 	const { a, vault, joinToken } = await createPair();
 	const bRoot = await mkdtemp(join(dir, "vf-case-"));
 	const { vault: obsVault, adapter } = createRealBackedObsidianVault(bRoot);
 	const { token: bToken } = await new Http(url, vault, joinToken).register();
-	const vf = new VaultFiles(obsVault);
+	let open = "";
+	const vf = new VaultFiles(obsVault, (p) => p === open);
 	const idx = new Index(adapter, ".obsidian/plugins/vaultsync/idx-", undefined);
 	const bNet = new Http(url, vault, bToken);
 	const bEngine = new Engine(vf, idx, bNet);
@@ -354,23 +354,33 @@ test("[M0.1 AUDIT H-3] case-aliased parent folder in VaultFiles permanently wedg
 		Object.keys(loaded?.base ?? {}).find(
 			(k) => loaded?.base[k]?.path === "notes/a.md",
 		) ?? "";
-	expect(loaded?.locations).toEqual({ [trackedId]: "Notes/a.md" });
+	const physical = (await adapter.exists("notes/local.md"))
+		? "Notes/a.md"
+		: "notes/a.md";
+	expect(loaded?.locations[trackedId] ?? loaded?.base[trackedId]?.path).toBe(
+		physical,
+	);
 
 	// Concurrent edits on both A ("notes/a.md") and B ("Notes/a.md"):
 	a.disk.write("notes/a.md", "remote-edit");
 	await a.sync();
-	const tfile = obsVault.getAbstractFileByPath("Notes/a.md") as TFileType;
+	const tfile = obsVault.getAbstractFileByPath(physical) as TFileType;
 	await obsVault.process(tfile, () => "local-edit");
 
 	const [conflict] = await bEngine.sync();
 	if (!conflict) throw Error("Expected conflict");
+	open = physical;
+	await expect(bEngine.keepBoth(conflict)).rejects.toThrow("关闭");
+	expect((await vf.list()).some((p) => p.includes("(conflict"))).toBe(false);
+	open = "";
 
-	// Clicking keepBoth() ignores s.locations[F1], calls VaultFiles.replace("notes/a.md"),
-	// hits file.path ("Notes/a.md") !== "notes/a.md", and traps F1 in s.held forever!
-	await bEngine.keepBoth(conflict);
-	expect(bEngine.problems["/notes/a.md"]).toContain("文件名拼写已变化");
+	expect(await bEngine.keepBoth(conflict)).toEqual([]);
 	await bEngine.sync();
-	expect(bEngine.problems["/notes/a.md"]).toContain("文件名拼写已变化");
+	expect(bEngine.problems).toEqual({});
+	expect(await vf.read(physical)).toEqual(bytes("remote-edit"));
+	const copy = (await vf.list()).find((p) => p.includes("(conflict"));
+	expect(copy && (await vf.read(copy))).toEqual(bytes("local-edit"));
+	expect((await idx.load())?.base[trackedId]?.path).toBe("notes/a.md");
 });
 
 test("[M0.1 AUDIT H-4] Index bricks vault on clean process exit between logN and tip write, and fails M0 migration if one M0 slot was torn", async () => {
@@ -436,7 +446,7 @@ test("[M0.1 AUDIT H-4] Index bricks vault on clean process exit between logN and
 	}
 });
 
-test("[M0.1 AUDIT M-1] keepBoth() on case-differing remote rename collision ('old.md' -> 'New.md' vs local 'new.md') resurrects zombie 'old.md' across all devices", async () => {
+test("[M0.1 M-1] case collision does not resurrect old path", async () => {
 	const { a, b } = await createPair();
 	a.disk.write("old.md", "original");
 	await a.sync();
@@ -452,12 +462,16 @@ test("[M0.1 AUDIT M-1] keepBoth() on case-differing remote rename collision ('ol
 	const [conflict] = await b.sync();
 	if (!conflict) throw Error("Expected conflict");
 
-	// finish() checks remote.path === path ("New.md" === "new.md" -> false!), forgetting to delete "old.md",
-	// and the trailing cycle() uploads stranded "old.md" as a brand-new File ID back to A!
-	await b.engine.keepBoth(conflict);
+	expect(await b.engine.keepBoth(conflict)).toEqual([]);
+	b.restart();
+	await b.sync();
 	await a.sync();
-	expect((await a.disk.list()).includes("old.md")).toBe(true);
-	expect(a.disk.files.size).toBe(3);
+	expect(await a.disk.snapshot()).toEqual(await b.disk.snapshot());
+	expect(a.disk.files.has("old.md")).toBe(false);
+	expect(a.disk.files.size).toBe(2);
+	expect(a.disk.files.get("New.md")).toEqual(bytes("remote-renamed"));
+	expect([...a.disk.files.values()]).toContainEqual(bytes("independent"));
+	expect(await a.net.changes(0)).toHaveLength(3);
 });
 
 test("[M0.1 AUDIT M-2] incremental scan(false) drops dirty flag after one transient read error and falsely reports clean sync", async () => {

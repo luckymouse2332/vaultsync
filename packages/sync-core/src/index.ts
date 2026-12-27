@@ -20,6 +20,7 @@ import {
 } from "./state";
 import {
 	movePlan,
+	localPath,
 	makeOp,
 	owners,
 	overlaps,
@@ -570,12 +571,20 @@ export class Engine {
 					if (e.hash && this.fs.editable?.(e.path) === false)
 						throw new FileIssue("目标正在编辑");
 				}
-				for (const step of plan.steps) {
+				for (const [index, step] of plan.steps.entries()) {
 					if (step.kind === "move" || step.before === null) continue;
 					const h = step.before;
-					const source =
-						plan.steps.find((x) => x.file === step.file && x.kind === "move")
-							?.from ?? step.from;
+					let source = step.from;
+					// A resolution can clean up an independent old path before moving the occupant.
+					for (let i = index - 1; i >= 0; i--) {
+						const prev = plan.steps[i];
+						if (
+							prev?.file === step.file &&
+							prev.kind === "move" &&
+							prev.to === source
+						)
+							source = prev.from;
+					}
 					const data = await this.fs.read(source);
 					if (!data || (await sha(data)) !== h)
 						throw new FileIssue("原件已更改");
@@ -729,7 +738,7 @@ export class Engine {
 				throw Error("Conflict has changed");
 			const { local, remote } = current;
 			if (
-				this.fs.editable?.(local.op.path) === false ||
+				this.fs.editable?.(localPath(s, file, local.op.path)) === false ||
 				this.fs.editable?.(remote.path) === false
 			)
 				throw Error("请先保存并关闭正在编辑的文件");
@@ -801,9 +810,11 @@ export class Engine {
 			await this.save();
 			return;
 		}
+		const path = localPath(s, file, local.op.path);
+		const destination = localPath(s, file, remote.path);
 		if (
 			s.heads[file]?.rev !== remote.rev ||
-			(await this.hash(local.op.path)) !== local.op.hash
+			(await this.hash(path)) !== local.op.hash
 		) {
 			delete s.resolution;
 			await this.save();
@@ -812,25 +823,26 @@ export class Engine {
 		// The copy is durable on the server. A separate ordinary receive/apply
 		// materializes its newest revision, even after an older ACK is replayed.
 		const old = s.base[file],
-			path = local.op.path;
+			origin = old && localPath(s, file, old.path);
 		const steps: Intent["steps"] = [];
 		if (
 			old?.hash &&
-			old.path !== path &&
+			origin &&
+			origin !== path &&
 			!s.moves[file] &&
-			remote.path === path
+			pathKey(remote.path) === pathKey(path)
 		) {
 			steps.push({
 				file,
 				kind: "replace",
-				from: old.path,
-				to: old.path,
+				from: origin,
+				to: origin,
 				before: old.hash,
 				after: null,
 			});
 		}
-		if (remote.hash && remote.path !== path) {
-			if (overlaps(path, remote.path)) {
+		if (remote.hash && destination !== path) {
+			if (overlaps(path, destination)) {
 				const tmp = `vaultsync-move-${uid()}.tmp`;
 				steps.push(
 					{
@@ -845,7 +857,7 @@ export class Engine {
 						file,
 						kind: "move",
 						from: tmp,
-						to: remote.path,
+						to: destination,
 						before: local.op.hash,
 						after: local.op.hash,
 					},
@@ -853,8 +865,8 @@ export class Engine {
 				steps.push({
 					file,
 					kind: "replace",
-					from: remote.path,
-					to: remote.path,
+					from: destination,
+					to: destination,
 					before: local.op.hash,
 					after: remote.hash,
 				});
@@ -863,8 +875,8 @@ export class Engine {
 					{
 						file,
 						kind: "replace",
-						from: remote.path,
-						to: remote.path,
+						from: destination,
+						to: destination,
 						before: null,
 						after: remote.hash,
 					},

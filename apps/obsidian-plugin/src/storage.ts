@@ -98,9 +98,14 @@ export class VaultFiles implements Files {
 	async move(from: string, to: string, expected: string) {
 		const f = await this.entry(from);
 		if (!(f instanceof TFile)) throw Error("源文件不存在");
+		from = this.physical(f, from);
 		const dest = await this.target(to);
 		await this.verify(f, from, expected);
-		if ((await this.vault.adapter.exists(dest)) || this.isOpen(from))
+		if (
+			(await this.vault.adapter.exists(dest)) ||
+			this.isOpen(from) ||
+			this.isOpen(dest)
+		)
 			throw Error("移动目标已占用或笔记正在编辑");
 		const pending = this.moves.get(f) ?? new Map<string, string>();
 		if (pending.size >= 8) pending.clear();
@@ -145,6 +150,15 @@ export class VaultFiles implements Files {
 			throw Error("恢复副本校验失败");
 		this.backupBytes += data.length;
 	}
+	private physical(file: TFile, path: string) {
+		// entry has checked every ancestor. Never mask a leaf rename.
+		if (
+			file.path.split("/").at(-1) !== path.split("/").at(-1) ||
+			pathKey(file.path) !== pathKey(path)
+		)
+			throw Error(`文件名拼写已变化 ${path}`);
+		return file.path;
+	}
 	async replace(
 		path: string,
 		expected: string | null,
@@ -155,7 +169,8 @@ export class VaultFiles implements Files {
 		if ((before ? await sha(before) : null) !== expected || this.isOpen(path))
 			throw Error(`文件已经更改或正在编辑 ${path}`);
 		if (file instanceof TFile && before && expected) {
-			if (file.path !== path) throw Error(`文件名拼写已变化 ${path}`);
+			path = this.physical(file, path);
+			if (this.isOpen(path)) throw Error("笔记正在编辑");
 			await this.backup(path, before, expected);
 			await this.verify(file, path, expected);
 			if (!body) {
@@ -181,6 +196,7 @@ export class VaultFiles implements Files {
 			} else await this.vault.modifyBinary(file, new Uint8Array(body).buffer);
 		} else if (body) {
 			const dest = await this.target(path);
+			if (this.isOpen(dest)) throw Error("目标正在编辑");
 			await this.vault.createBinary(dest, new Uint8Array(body).buffer);
 		}
 		if (body) {
