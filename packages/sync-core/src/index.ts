@@ -61,7 +61,6 @@ export class Engine {
 	private stopped = false;
 	private epoch = 0;
 	private dirty = new Set<string>();
-	private created = new Set<string>();
 	private full = true;
 	needsScan = false;
 	private expected = new Map<string, string | null>();
@@ -137,11 +136,10 @@ export class Engine {
 		const data = await this.fs.read(path);
 		return data ? sha(data) : null;
 	}
-	changed(path: string, created = false) {
+	changed(path: string) {
 		if (hidden(path)) return false;
 		this.dirty.add(path);
 		if (this.expected.has(path)) return false;
-		if (created) this.created.add(path);
 		this.epoch++;
 		return true;
 	}
@@ -311,7 +309,7 @@ export class Engine {
 				this.problem(path, "不支持的路径", file);
 				continue;
 			}
-			if (!byPath.has(path) && unknown && !this.created.has(path)) {
+			if (!byPath.has(path) && unknown) {
 				this.problem(path, "有未核对的移动，暂缓新增");
 				continue;
 			}
@@ -903,7 +901,6 @@ export class Engine {
 		await this.pull();
 		if (generation === this.epoch) await this.reconcile();
 		if (generation === this.epoch) await this.publish(generation);
-		if (generation === this.epoch) this.created.clear();
 		this.needsScan = generation !== this.epoch;
 		await this.save();
 		return Object.values(s.conflicts);

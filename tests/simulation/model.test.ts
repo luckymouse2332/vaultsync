@@ -963,3 +963,23 @@ test("M0.1 H2 ambiguous move preserves both paths and resumes after verified rep
 	expect(b.disk.files.has("a")).toBe(false);
 	expect(b.disk.files.get("b")).toEqual(bytes("A"));
 });
+
+test("M0.1 L2 watcher delete/create cannot mint a new identity over an unexplained move", async () => {
+	const l = new Ledger(),
+		a = peer(l);
+	a.disk.write("old", "body");
+	await a.engine.sync();
+	a.disk.files.delete("old");
+	await a.engine.observedRemoval("old");
+	a.disk.write("new", "body");
+	a.engine.changed("new");
+	await a.engine.sync(false);
+	a.restart();
+	await a.engine.sync();
+	expect(a.engine.problems["/new"]).toContain("未核对");
+	expect(l.log).toHaveLength(1);
+	await a.engine.rename("old", "new");
+	await a.engine.sync();
+	expect(l.log).toHaveLength(2);
+	expect(l.log.at(-1)).toMatchObject({ file: l.log[0]?.file, path: "new" });
+});

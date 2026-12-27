@@ -1,5 +1,8 @@
 import { expect, test, vi } from "vitest";
-import type { App, PluginManifest } from "obsidian";
+import { Index } from "../../apps/obsidian-plugin/src/journal";
+import { initial, Http } from "../../packages/sync-core/src";
+import { sha } from "../../packages/protocol/src";
+import type { App, PluginManifest, DataAdapter } from "obsidian";
 import VaultSync from "../../apps/obsidian-plugin/src";
 const mock = vi.hoisted(() => ({
 	request: vi.fn(),
@@ -104,4 +107,64 @@ test("L-3 M-5 reject insecure or missing credentials; late registration cannot s
 	expect(p.settings.connected).toBe(false);
 	expect(Reflect.get(p, "loop")).toBeUndefined();
 	p.onunload();
+});
+
+test("M0.1 M4 lost credential accepts only original device binding before any request", async () => {
+	const plugin = instance(),
+		values = new Map<string, string>();
+	const adapter: Partial<DataAdapter> = {
+		async exists(p) {
+			return values.has(p);
+		},
+		async read(p) {
+			return values.get(p) ?? "";
+		},
+		async write(p, data) {
+			values.set(p, data);
+		},
+	};
+	const url = "http://127.0.0.1",
+		vault = crypto.randomUUID(),
+		device = crypto.randomUUID(),
+		token = crypto.randomUUID();
+	const net = new Http(url, vault, token);
+	const key = await sha(new TextEncoder().encode(net.root));
+	const state = {
+		...initial(),
+		device,
+		identity: vault,
+		binding: await net.binding,
+	};
+	const j = new Index(
+		adapter as DataAdapter,
+		`plugin/index-${key}-`,
+		device,
+		true,
+	);
+	await new Index(adapter as DataAdapter, `plugin/index-${key}-`, device).save(
+		state,
+	);
+	Object.assign(plugin.app.vault, { adapter });
+	Reflect.set(plugin, "manifest", { dir: "plugin" });
+	plugin.loadData = async () => ({
+		url,
+		vault,
+		device,
+		connected: false,
+		initialized: true,
+		secret: crypto.randomUUID(),
+		token: "",
+	});
+	await plugin.onload();
+	mock.request.mockClear();
+	await expect(plugin.connect(url, vault, crypto.randomUUID())).rejects.toThrow(
+		"绑定不匹配",
+	);
+	expect(plugin.settings.connected).toBe(false);
+	await plugin.connect(url, vault, token);
+	plugin.onunload();
+	expect(mock.request).not.toHaveBeenCalled();
+	expect(plugin.settings.device).toBe(device);
+	expect(plugin.settings.token === token).toBe(true);
+	expect((await j.load())?.device).toBe(device);
 });

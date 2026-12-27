@@ -99,8 +99,7 @@ export default class VaultSync extends Plugin {
 			const v = this.app.vault;
 			for (const event of ["create", "modify", "delete"] as const) {
 				const wake = (f: { path: string }) => {
-					if (this.engine?.changed(f.path, event === "create"))
-						this.loop?.wake();
+					if (this.engine?.changed(f.path)) this.loop?.wake();
 				};
 				if (event === "create") this.registerEvent(v.on("create", wake));
 				else if (event === "modify") this.registerEvent(v.on("modify", wake));
@@ -162,7 +161,8 @@ export default class VaultSync extends Plugin {
 		const g = ++this.generation;
 		await this.loop?.stop();
 		checkUrl(url);
-		if (!token) throw Error("设备凭据不可用，请核对原设备设置");
+		if (!token)
+			throw Error("设备凭据不可用，请断开后用原设备令牌恢复，不要重新注册");
 		const net = new Http(url, vault, token, request, this.settings.device);
 		const key = await sha(new TextEncoder().encode(net.root));
 		const dir = this.manifest.dir;
@@ -209,14 +209,38 @@ export default class VaultSync extends Plugin {
 		checkUrl(url);
 		const known = this.settings;
 		const reuse = known.url === url && known.vault === vault;
-		if (join && reuse && known.token && known.initialized)
+		if (join && reuse && known.token && (known.initialized || known.device))
 			throw Error("重连请留空认证信息，使用原设备身份");
+		const recovering =
+			!known.token && !!(known.secret || known.device || known.initialized);
+		if (recovering && (!reuse || !join))
+			throw Error("请保持原地址和 Vault 标识，输入备份中的原设备令牌");
 		if (!join && (!reuse || !known.token)) throw Error("请输入注册令牌");
 		this.busy = true;
 		const g = ++this.generation;
 		try {
 			let next = known;
-			if (join) {
+			if (recovering) {
+				const net = new Http(url, vault, join, request, known.device);
+				const key = await sha(new TextEncoder().encode(net.root));
+				const dir = this.manifest.dir;
+				if (!dir) throw Error("插件目录不可用");
+				const state = await new Index(
+					this.app.vault.adapter,
+					`${dir}/index-${key}-`,
+					known.device,
+					true,
+				).load();
+				if (
+					!state ||
+					state.identity !== vault ||
+					state.binding !== (await net.binding) ||
+					(known.device && state.device !== known.device)
+				)
+					throw Error("原设备绑定不匹配，请保留索引，按故障恢复文档离线核对");
+				this.verifiedSecret = undefined;
+				next = { ...known, token: join, secret: undefined };
+			} else if (join) {
 				this.registration = new Http(url, vault, join, request);
 				const device = await this.registration.register();
 				next = {
@@ -377,7 +401,13 @@ class SettingsTab extends PluginSettingTab {
 		);
 		new Setting(el).setName("认证信息").addText((t) => {
 			t.inputEl.type = "password";
-			t.setPlaceholder(p.settings.token ? "已保存设备令牌" : "注册令牌")
+			t.setPlaceholder(
+				p.settings.token
+					? "已保存设备令牌"
+					: p.settings.secret || p.settings.device || p.settings.initialized
+						? "原设备令牌（从备份恢复）"
+						: "注册令牌",
+			)
 				.setDisabled(connected)
 				.onChange((v) => {
 					join = v.trim();
