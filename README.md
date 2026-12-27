@@ -2,7 +2,7 @@
 
 **Your vault. Your server. Just works.**
 
-VaultSync 是面向 Obsidian 的自托管双向文件同步系统。M0.1 支持笔记和二进制附件、离线追赶、重命名、删除传播及手动保留冲突双方。建议只在已备份的测试库中试用。**服务端能读取内容。没有端到端加密，尚未通过移动端实机测试或独立安全审计。**
+VaultSync 是面向 Obsidian 的自托管双向文件同步系统。M0.2 支持笔记和二进制附件、离线追赶、重命名、删除传播及手动保留冲突双方。建议只在已备份的测试库中试用。**服务端能读取内容。没有端到端加密，尚未通过移动端实机测试或独立安全审计。**
 
 ## 在本机启动
 
@@ -44,6 +44,8 @@ curl -fsS -X POST -H "Authorization: Bearer $VAULTSYNC_ADMIN" http://127.0.0.1:8
 
 ## 从 M0 升级
 
+已运行 M0.1 时，先暂停各端并备份 Vault、插件目录和服务数据卷。M0.2 沿用服务端 schema 002 与原 HTTP 报文。首次加载会验证已有日志并补写最新指针副本 seal。不要交替使用旧客户端写入同一索引。断网、半写、挂起操作及原设备凭据恢复见[故障恢复](docs/architecture/failure.md)。
+
 先暂停所有设备并备份完整服务卷、各端 Vault、插件配置及索引。确认没有未解决的旧版在途提交、应用或冲突处理，再升级服务及所有客户端。服务器自动执行 002 迁移。首次上传循环改名会启用新版读写要求，旧端将收到 426。不要让旧版服务接管升级后的库。升级失败按[故障恢复](docs/architecture/failure.md)在隔离副本核对。
 
 仅本机回环允许 HTTP。插件使用可用的 SecretStorage，跨启动验证成功前或旧版应用中配置仍可能含明文令牌。插件目录内的暂存与恢复副本也含明文。不要把这些目录同步到第三方或提交到 Git。未验证移动端实机，不用于生产。
@@ -68,11 +70,21 @@ node tests/integration/compose.mjs
 
 本机直接运行可在设置 VAULTSYNC_ADMIN 后执行 `cargo run --locked`。VAULTSYNC_DB 默认 vaultsync.sqlite，VAULTSYNC_ADDR 默认 127.0.0.1:8787。Compose 中 VAULTSYNC_PORT 调整宿主机端口。
 
-设置 VAULTSYNC_SEEDS=1000 后执行 pnpm test 可运行长测，默认 100 个种子。用 `node tests/integration/physical.mjs --linux` 在临时 Node 24 容器验证 Linux 文件系统，需要本地有 node:24-bookworm-slim 镜像。
+先完成 debug 构建，再按需要运行各层测试。
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm test:quick` | 日常快速回归，覆盖第二轮审查、插件模拟和独立规划器校验。 |
+| `pnpm test:integration` 或 `pnpm test` | 完整 Vitest 套件，包括真实服务、进程退出、故障注入、100 个状态机种子和排列测试。 |
+| `pnpm test:extended` | 里程碑扩展验证，完整重跑并将多设备模型增至 1,000 个种子，每个种子 100 步。 |
+
+物理卷、Docker 和桌面脚本独立执行。用 `node tests/integration/physical.mjs --linux` 在临时 Node 24 容器验证 Linux 文件系统，需要本地有 node:24-bookworm-slim 镜像。Windows 下先完成 debug 构建再启动服务进程，使用中的可执行文件无法被 Cargo 替换。
 
 桌面验收需设置 OBSIDIAN_EXE 为可执行文件的绝对路径，运行 `node tests/integration/desktop.mjs`。脚本在 dist/smoke-* 创建独立配置、测试库及临时数据库，启动可见测试窗口并强制重启自己的进程。运行前关闭其他 Obsidian 窗口以方便区分。如宿主显示信任提示，先核实为本次生成的隔离库，再由操作者决定是否启用 VaultSync 与测试观察器。仅分发 dist/vaultsync，测试目录包含临时令牌。
 
 ## 进一步阅读
+
+- [M0.2 逐项修复与测试证据](docs/M0.2.md) · [客户端提交与恢复](docs/adr/0003-m02.md)
 
 - [M0.1 修复与验证](docs/M0.1.md) · [原审查](docs/audit/M0-original.md) · [已确认计划](docs/audit/M0.1-plan.md)
 - [M0 开发报告](docs/M0.md) · [后续计划](docs/roadmap.md)

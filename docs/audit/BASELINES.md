@@ -6,7 +6,7 @@
 
 - [M0 原审查](M0-original.md)、[原始反例归档](audit.test.ts.txt)和[改写后的回归测试](../../tests/integration/audit.test.ts)记录上一轮缺陷与修复。
 - [M0.1 修复报告](../M0.1.md)记录当时的本地验证范围。后续[独立对抗测试](../../tests/integration/m01-audit.test.ts)新增 H-1 至 H-4、M-1 至 M-3 共七组复现。应按审查轮次区分同名编号。
-- 这些新增测试断言故障现象。断言成立表示缺陷可以复现。复测请使用隔离库，先执行 `cargo build --locked`，再执行 `pnpm test`。
+- 标签中的七组测试断言故障现象。断言成立表示缺陷可以复现。M0.2 分支改为正向不变量断言。复测请使用隔离库，先执行 `cargo build --locked`，再执行 `pnpm test`。
 
 ## M0.2 修复与验收
 
