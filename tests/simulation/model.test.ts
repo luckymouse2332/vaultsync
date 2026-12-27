@@ -1,4 +1,5 @@
 import { test, expect, vi } from "vitest";
+import { createHash } from "node:crypto";
 import {
 	Engine,
 	Http,
@@ -232,7 +233,9 @@ test("I1–10 seeded multi-client edits, offline catchup, rename, deletion and r
 			path: `owned-${i}`,
 			content: "",
 			file: "",
+			present: false,
 		}));
+		const allocated = new Set<string>();
 		const trace: string[] = [];
 		try {
 			for (let i = 0; i < 100; i++) {
@@ -256,7 +259,9 @@ test("I1–10 seeded multi-client edits, offline catchup, rename, deletion and r
 					c.disk.files.delete(f.path);
 					await c.engine.deleted(f.path);
 					f.file = "";
+					f.present = false;
 				} else if (action <= 4) {
+					f.present = true;
 					f.content = rnd() < 0.3 ? "" : `edit${i}`;
 					c.disk.write(f.path, f.content);
 				}
@@ -275,12 +280,25 @@ test("I1–10 seeded multi-client edits, offline catchup, rename, deletion and r
 				} finally {
 					c.net.submit = submit;
 				}
+				// Derive existence and payload from the issued commands only. Bind a
+				// newly allocated identity once and forbid reuse after deletion.
+				if (
+					[...l.heads.values()].filter((e) => e.hash).length !==
+					files.filter((f) => f.present).length
+				)
+					throw Error("unexpected live count");
 				for (const x of files) {
 					const e = [...l.heads.values()].find(
 						(e) => e.hash && e.path === x.path,
 					);
+					if (Boolean(e) !== x.present) throw Error("wrong existence");
 					if (x.file && e?.file !== x.file) throw Error("identity lost");
 					if (e) {
+						if (!x.file && allocated.has(e.file))
+							throw Error("reused deleted identity");
+						allocated.add(e.file);
+						if (e.hash !== createHash("sha256").update(x.content).digest("hex"))
+							throw Error("wrong digest");
 						if (
 							new TextDecoder().decode(l.blobs.get(e.hash ?? "")) !== x.content
 						)

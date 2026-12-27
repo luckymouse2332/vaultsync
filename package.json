@@ -8,6 +8,9 @@
     "lint": "biome lint apps packages tests",
     "format": "biome format --write apps packages tests",
     "test": "vitest run",
+    "test:quick": "vitest run tests/integration/m01-audit.test.ts tests/integration/plugin.test.ts tests/simulation/planner.test.ts",
+    "test:integration": "vitest run",
+    "test:extended": "node tests/extended.mjs",
     "build": "node apps/obsidian-plugin/build.mjs"
   },
   "devDependencies": {

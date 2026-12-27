@@ -38,7 +38,9 @@ const server = spawn(
 );
 let desktop;
 async function until(label, fn) {
-	for (let i = 0; i < 300; i++) {
+	// First launch can require a human to review Obsidian's vault trust dialog.
+	const attempts = label === "upload from desktop" ? 1200 : 300;
+	for (let i = 0; i < attempts; i++) {
 		if (desktop.exitCode !== null)
 			throw Error(`Desktop exited ${desktop.exitCode}`);
 		if (await fn()) {

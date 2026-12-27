@@ -310,7 +310,7 @@ test("[M0.1 H-2] offline edit after interrupted GET remains resolvable", async (
 	let bEngine = new Engine(bDisk, bDisk, bNet);
 	await bEngine.sync();
 
-	// Remote updates doc.md -> v2-remote; B starts downloading, persists plan.started=true, then loses network!
+	// Drop the download after recording the plan, before any write is authorized.
 	a.disk.write("doc.md", "v2-remote");
 	await a.sync();
 	dropNextDownload = true;
