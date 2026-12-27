@@ -54,6 +54,38 @@ const checksum = (s: string) => sha(new TextEncoder().encode(s));
 const corrupt = () =>
 	Error("同步索引损坏，请暂停并保留目录，在隔离副本从日志恢复，禁止传播删除");
 type Pointer = { n: number; start: number; digest: string };
+const marker = "journal-2-sealed";
+function parse(raw: string) {
+	try {
+		return JSON.parse(raw);
+	} catch (err) {
+		if (err instanceof SyntaxError) return undefined;
+		throw err;
+	}
+}
+async function pointer(raw: string | null): Promise<Pointer | undefined> {
+	if (!raw) return;
+	const envelope = parse(raw);
+	if (
+		typeof envelope?.body !== "string" ||
+		(await checksum(envelope.body)) !== envelope.digest
+	)
+		return;
+	const p = parse(envelope.body);
+	if (
+		!Number.isSafeInteger(p?.n) ||
+		!Number.isSafeInteger(p.start) ||
+		p.start < 1 ||
+		p.n < p.start ||
+		!/^[0-9a-f]{64}$/.test(p.digest)
+	)
+		throw corrupt();
+	return p;
+}
+async function encode(p: Pointer) {
+	const body = JSON.stringify(p);
+	return JSON.stringify({ body, digest: await checksum(body) });
+}
 // Acknowledged revisions frequently occur in three maps. Store each
 // revision once per checkpoint, including when the cursor lags far behind.
 function pack(s: State) {
@@ -115,8 +147,19 @@ export class Index implements Persistence {
 	async stage(h: string, data: Uint8Array) {
 		if ((await sha(data)) !== h) throw Error("Invalid staging hash");
 		const path = `${this.prefix}blob-${h}`;
-		if (!(await this.adapter.exists(path)))
-			await this.adapter.writeBinary(path, new Uint8Array(data).buffer);
+		if (await this.adapter.exists(path)) {
+			const old = await this.bytes(h);
+			const actual = await sha(old);
+			if (actual === h) return;
+			const evidence = this.prefix + "damaged-" + h + "-" + actual;
+			await this.adapter.writeBinary(evidence, new Uint8Array(old).buffer);
+			if (
+				(await sha(new Uint8Array(await this.adapter.readBinary(evidence)))) !==
+				actual
+			)
+				throw corrupt();
+		}
+		await this.adapter.writeBinary(path, new Uint8Array(data).buffer);
 		if ((await sha(await this.bytes(h))) !== h)
 			throw Error("暂存写入失败，请保留原件");
 	}
@@ -129,19 +172,31 @@ export class Index implements Persistence {
 	// Old clients stored Base64 in multiple locations. Keep both original
 	// slots untouched until a new checkpoint and its pointer are verified.
 	private async migrate() {
+		let found = false;
 		let best = 0,
 			legacy: State | undefined;
 		for (const slot of ["0", "1"]) {
 			const raw = await this.read(slot);
 			if (raw === null) continue;
-			const { generation, body, digest } = JSON.parse(raw);
-			if ((await checksum(`${generation}:${body}`)) !== digest) throw corrupt();
+			found = true;
+			const { generation, body, digest } = parse(raw) ?? {};
+			if (
+				!Number.isSafeInteger(generation) ||
+				generation < 1 ||
+				typeof body !== "string" ||
+				(await checksum(`${generation}:${body}`)) !== digest
+			)
+				continue;
+			if (generation === best) throw corrupt();
 			if (generation > best) {
 				legacy = JSON.parse(body);
 				best = generation;
 			}
 		}
-		if (!legacy) return null;
+		if (!legacy) {
+			if (found) throw corrupt();
+			return null;
+		}
 		if (Number(legacy.version) !== 1 || legacy.intent) throw corrupt();
 		const s: State = {
 			...initial(),
@@ -169,40 +224,54 @@ export class Index implements Persistence {
 			}
 			if (!p.op.hash) delete s.queue[p.op.file];
 		}
+		this.loaded = true;
 		await this.save(s);
 		return s;
 	}
 	private async restore() {
-		const pointers: Pointer[] = [];
-		for (const slot of ["tip0", "tip1"]) {
-			const raw = await this.read(slot);
-			if (raw === null) continue;
-			const { body, digest } = JSON.parse(raw);
-			if ((await checksum(body)) !== digest) throw corrupt();
-			const p = JSON.parse(body);
-			if (
-				!Number.isSafeInteger(p.n) ||
-				!Number.isSafeInteger(p.start) ||
-				p.start < 1 ||
-				p.n < p.start
-			)
-				throw corrupt();
-			pointers.push(p);
-		}
-		const tip = pointers.sort((a, b) => b.n - a.n)[0];
+		// The seal is a duplicate of the last published pointer. A returned save
+		// always has two witnesses. Never downgrade past either valid witness.
+		const slots = await Promise.all(
+			["tip0", "tip1", "seal"].map((name) => this.read(name)),
+		);
+		const [a, b, seal] = await Promise.all(slots.map(pointer));
+		if ((a && a.n % 2 !== 0) || (b && b.n % 2 !== 1)) throw corrupt();
+		const tips = [a, b, seal]
+			.filter((x): x is Pointer => !!x)
+			.sort((x, y) => y.n - x.n);
+		const tip = tips[0];
 		if (!tip) {
+			const init = await this.read("initialized");
+			const partial = init !== null && marker.startsWith(init);
 			if (
-				(await this.read("log1")) !== null ||
-				(await this.read("initialized")) !== null
+				slots[0] !== null ||
+				slots[2] !== null ||
+				(await this.read("log2")) !== null ||
+				(!partial &&
+					(init !== null ||
+						slots[1] !== null ||
+						(await this.read("log1")) !== null))
 			)
 				throw corrupt();
 			const migrated = await this.migrate();
 			if (!migrated && this.existing) throw corrupt();
 			return migrated;
 		}
+		for (const p of tips)
+			if (
+				tip.n - p.n > 1 ||
+				(p.n === tip.n && (p.digest !== tip.digest || p.start !== tip.start))
+			)
+				throw corrupt();
+		if ((await this.read(`log${tip.n + 2}`)) !== null) throw corrupt();
+		// For an unsealed M0.1 index, a damaged latest tip plus a complete
+		// successor could represent an authorized action. Preserve it for review.
 		if (
-			pointers.length !== Math.min(2, tip.n) ||
-			(pointers[1] && pointers[1].n !== tip.n - 1)
+			!seal &&
+			slots[2] === null &&
+			slots[(tip.n + 1) % 2] !== null &&
+			!(tip.n % 2 ? a : b) &&
+			(await this.read(`log${tip.n + 1}`)) !== null
 		)
 			throw corrupt();
 		let state = initial(),
@@ -218,12 +287,11 @@ export class Index implements Persistence {
 			else replay(state, item.delta);
 			prior = digest;
 		}
-		if (
-			prior !== tip.digest ||
-			state.version !== 2 ||
-			(await this.read(`log${tip.n + 1}`)) !== null
-		)
-			throw corrupt();
+		if (prior !== tip.digest || state.version !== 2) throw corrupt();
+		const raw = await encode(tip);
+		if ((tip.n % 2 ? b : a)?.n !== tip.n)
+			await this.write(`tip${tip.n % 2}`, raw);
+		if (seal?.n !== tip.n) await this.write("seal", raw);
 		this.tip = tip;
 		return state;
 	}
@@ -240,13 +308,7 @@ export class Index implements Persistence {
 		return this.current ? structuredClone(this.current) : null;
 	}
 	async save(s: State) {
-		if (
-			!this.loaded &&
-			!this.current &&
-			!this.tip &&
-			(await this.read("tip1")) !== null
-		)
-			throw corrupt();
+		if (!this.loaded && (await this.load())) throw corrupt();
 		const n = (this.tip?.n ?? 0) + 1;
 		const start = this.tip?.start ?? 1;
 		const checkpoint =
@@ -261,14 +323,12 @@ export class Index implements Persistence {
 		});
 		const digest = await checksum(body);
 		const tip = { n, start: checkpoint ? n : start, digest };
-		const pointer = JSON.stringify(tip);
+		const published = await encode(tip);
 		try {
-			if (n === 1) await this.write("initialized", "2");
+			if (n === 1) await this.write("initialized", marker);
 			await this.write(`log${n}`, JSON.stringify({ body, digest }));
-			await this.write(
-				`tip${n % 2}`,
-				JSON.stringify({ body: pointer, digest: await checksum(pointer) }),
-			);
+			await this.write(`tip${n % 2}`, published);
+			await this.write("seal", published);
 		} catch (err) {
 			this.loaded = false;
 			this.current = undefined;
@@ -298,10 +358,11 @@ export class Index implements Persistence {
 				if (step.before) keep.add(step.before);
 				if (step.after) keep.add(step.after);
 			}
-		const pending = await this.read("retired");
-		if (pending)
-			for (const file of JSON.parse(pending) as string[]) {
+		const pending = parse((await this.read("retired")) ?? "[]");
+		if (Array.isArray(pending))
+			for (const file of pending) {
 				if (
+					typeof file !== "string" ||
 					!/^(blob-[a-f0-9]{64}|log[0-9]+)$/.test(file) ||
 					keep.has(file.slice(5))
 				)

@@ -35,7 +35,10 @@ test("I9 cold process exit at journal, payload, checkpoint and pointer boundarie
  io.readBinary=async p=>new Uint8Array(await readFile(p)).buffer
  const j=new Index(io,"j-")
  const data=new TextEncoder().encode("original payload"),hash=await sha(data)
- if(cut===0){
+ if(cut===-1){
+ const state=await j.load()??initial();await j.stage(hash,data);state.problems["/probe"]="progress";await j.save(state);
+ if((await new Index(io,"j-").load()).problems["/probe"]!=="progress")throw Error("no progress")
+ }else if(cut===0){
  try{
  const s=await j.load()
  if(!s)console.log("fresh")
@@ -56,7 +59,7 @@ test("I9 cold process exit at journal, payload, checkpoint and pointer boundarie
  `,
 			},
 		});
-		for (let cut = 1; cut <= 18; cut++) {
+		for (let cut = 1; cut <= 24; cut++) {
 			const cwd = join(root, String(cut));
 			await mkdir(cwd);
 			const run = (n: number) =>
@@ -72,27 +75,10 @@ test("I9 cold process exit at journal, payload, checkpoint and pointer boundarie
 			expect(first.status, first.stderr).toBe(0);
 			expect(second.status, second.stderr).toBe(0);
 			expect(first.stdout).toBe(second.stdout);
-			const expected = [
-				"fresh",
-				"fresh",
-				"fresh",
-				"fresh",
-				"blocked",
-				"blocked",
-				"blocked",
-				"blocked",
-				"blocked",
-				"blocked",
-				"blocked",
-				"queued",
-				"queued",
-				"blocked",
-				"blocked",
-				"blocked",
-				"blocked",
-				"flight",
-			];
-			expect(first.stdout.trim(), String(cut)).toBe(expected[cut - 1]);
+			const expected = cut < 12 ? "fresh" : cut < 21 ? "queued" : "flight";
+			expect(first.stdout.trim(), String(cut)).toBe(expected);
+			const progress = run(-1);
+			expect(progress.status, progress.stderr).toBe(0);
 			expect(await readFile(join(cwd, "original"), "utf8")).toBe(
 				"original payload",
 			);

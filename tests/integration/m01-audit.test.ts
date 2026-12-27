@@ -383,7 +383,7 @@ test("[M0.1 H-3] physical parent spelling survives conflict resolution", async (
 	expect((await idx.load())?.base[trackedId]?.path).toBe("notes/a.md");
 });
 
-test("[M0.1 AUDIT H-4] Index bricks vault on clean process exit between logN and tip write, and fails M0 migration if one M0 slot was torn", async () => {
+test("[M0.1 H-4] uncommitted tail and one torn legacy slot recover", async () => {
 	// Part A: Intact checkpoint at n=1 (tip1 + log1), clean process exit right after writing log2 (before tip0):
 	{
 		const map = new Map<string, string>();
@@ -414,12 +414,13 @@ test("[M0.1 AUDIT H-4] Index bricks vault on clean process exit between logN and
 		s2.cursor = 2;
 		await expect(j1.save(s2)).rejects.toThrow("SIGKILL before tip0 write");
 
-		// Even though tip1 + log1 are 100% checksum-valid and save(s2) never resolved, cold boot bricks the vault!
 		const jCold = new Index(io as DataAdapter, "p/i-");
-		await expect(jCold.load()).rejects.toThrow("同步索引损坏");
+		expect((await jCold.load())?.cursor).toBe(1);
+		stopBeforeTip0 = false;
+		await jCold.save(s2);
+		expect((await new Index(io as DataAdapter, "p/i-").load())?.cursor).toBe(2);
 	}
 
-	// Part B: M0 vault with valid slot "0" (gen 2) and torn slot "1" (gen 3 torn) — valid in M0, bricks in M0.1 migrate():
 	{
 		const map = new Map<string, string>();
 		const legacyBody = JSON.stringify({ ...initial(), version: 1, cursor: 5 });
@@ -440,9 +441,8 @@ test("[M0.1 AUDIT H-4] Index bricks vault on clean process exit between logN and
 				map.set(p, d);
 			},
 		};
-		await expect(new Index(io as DataAdapter, "m-").load()).rejects.toThrow(
-			"同步索引损坏",
-		);
+		expect((await new Index(io as DataAdapter, "m-").load())?.cursor).toBe(5);
+		expect(map.get("m-1")).toContain("torn");
 	}
 });
 

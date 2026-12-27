@@ -789,3 +789,75 @@ test("I1 I6 I9 three peers, racing edits, renames, deletes and lost resolution A
 		expect(l.log).toHaveLength(3);
 	}
 }, 30000);
+
+test("M0.1 H4 lost single pointer never rewinds an authorized operation; broken committed chain stops", async () => {
+	for (const name of ["tip0", "tip1", "seal"]) {
+		const { io, text } = adapter(),
+			j = new Index(io, "z-"),
+			state = initial();
+		await j.save(state);
+		state.flight = [{ op: makeOp(id(), "x", null, id()) }];
+		await j.save(state);
+		text.set("z-" + name, "{");
+		expect(await new Index(io, "z-").load()).toEqual(state);
+		text.set("z-log2", "{");
+		const snapshot = [...text];
+		await expect(new Index(io, "z-").load()).rejects.toThrow("恢复");
+		expect([...text]).toEqual(snapshot);
+	}
+});
+test("M0.1 H4 migration, checkpoint rollover and retirement tolerate torn writes and lost write replies", async () => {
+	for (const migration of [true, false]) {
+		for (const mode of ["before", "torn", "after"]) {
+			for (const name of migration
+				? ["initialized", "log1", "tip1", "seal"]
+				: ["log129", "tip1", "seal", "retired"]) {
+				const { io, text } = adapter(),
+					j = new Index(io, "x/j-"),
+					state = initial();
+				if (migration) {
+					const body = JSON.stringify({ ...state, version: 1 });
+					text.set(
+						"x/j-0",
+						JSON.stringify({
+							generation: 2,
+							body,
+							digest: await sha(bytes("2:" + body)),
+						}),
+					);
+				} else {
+					for (let i = 1; i <= 128; i++) {
+						state.cursor = i;
+						await j.save(state);
+					}
+					state.cursor++;
+				}
+				const write = io.write;
+				io.write = async (p, d) => {
+					if (p !== "x/j-" + name) return write(p, d);
+					if (mode !== "before")
+						await write(p, mode === "torn" ? d.slice(0, d.length / 2) : d);
+					throw Error("interrupt");
+				};
+				await expect(migration ? j.load() : j.save(state)).rejects.toThrow(
+					"interrupt",
+				);
+				io.write = write;
+				const cold = new Index(io, "x/j-");
+				const restored = await cold.load();
+				expect(restored?.cursor).toBe(
+					migration
+						? 0
+						: name === "seal" ||
+								name === "retired" ||
+								(name === "tip1" && mode === "after")
+							? 129
+							: 128,
+				);
+				if (migration) expect(text.has("x/j-0")).toBe(true);
+				await cold.save(state);
+				expect((await new Index(io, "x/j-").load())?.cursor).toBe(state.cursor);
+			}
+		}
+	}
+}, 30000);
