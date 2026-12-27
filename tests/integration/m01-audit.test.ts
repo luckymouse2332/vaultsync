@@ -257,7 +257,7 @@ function createRealBackedObsidianVault(root: string) {
 	return { vault: vault as Vault, adapter: adapter as DataAdapter, files };
 }
 
-test("[M0.1 AUDIT H-1] nextGroup bundles new file (base: null) with move cycle into /v2/moves, causing permanent 409 Conflict deadlock", async () => {
+test("[M0.1 H-1] only the SCC moves together before dependent creation", async () => {
 	const { a } = await createPair();
 	// Initial synced files: "dir" (file) and "other" (file).
 	a.disk.write("dir", "one");
@@ -274,17 +274,19 @@ test("[M0.1 AUDIT H-1] nextGroup bundles new file (base: null) with move cycle i
 	await a.engine.rename("other", "dir/old.md");
 	await a.engine.rename("tmp-swap", "other");
 
-	// nextGroup computes reachable closure {dir/00-new.md, other, dir/old.md} and posts all 3 to /v2/moves.
-	// Server rejects base:null inside /v2/moves with 409 Conflict, deadlocking all 3 files forever!
 	await a.sync();
-	expect(a.engine.problems["/dir/00-new.md"]).toContain("路径被占用");
-	expect(a.engine.problems["/dir/old.md"]).toContain("路径被占用");
-	expect(a.engine.problems["/other"]).toContain("路径被占用");
-
-	// Retrying sync() never self-heals: server log still only has the initial 2 revisions!
+	a.restart();
 	await a.sync();
-	expect(Object.keys(a.engine.problems)).toHaveLength(3);
-	expect(await a.net.changes(0)).toHaveLength(2);
+	expect(a.engine.problems).toEqual({});
+	const log = await a.net.changes(0);
+	expect(log).toHaveLength(5);
+	expect(log.slice(2, 4).map((e) => e.group?.size)).toEqual([2, 2]);
+	expect(log[4]).toMatchObject({ path: "dir/00-new.md", base: null });
+	expect(log[4]?.group).toBeUndefined();
+	for (const original of log.slice(0, 2))
+		expect(log.slice(2).find((e) => e.file === original.file)?.hash).toBe(
+			original.hash,
+		);
 });
 
 test("[M0.1 AUDIT H-2] interrupted single-file download followed by offline local edit traps file in s.held forever instead of creating a Conflict", async () => {

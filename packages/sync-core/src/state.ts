@@ -39,6 +39,7 @@ export interface State {
 	suspect: Record<string, string>;
 	held: Record<string, Intent>;
 	flight?: Pending[];
+	rejected?: Record<string, string>;
 	resolution?: Resolution;
 	intent?: Intent;
 	witness: Record<number, Revision>;

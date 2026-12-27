@@ -261,6 +261,22 @@ export default class VaultSync extends Plugin {
 		}
 		const modal = new Modal(this.app);
 		modal.setTitle(`VaultSync · ${this.status}`);
+		if (
+			Object.values(engine.problems).some((reason) =>
+				reason.includes("重试移动组"),
+			)
+		)
+			new Setting(modal.contentEl).addButton((btn) =>
+				btn.setButtonText("重试移动组").onClick(async () => {
+					try {
+						await engine.retryMoves();
+						modal.close();
+						this.loop?.wake(0);
+					} catch (err) {
+						new Notice(String(err));
+					}
+				}),
+			);
 		for (const [key, reason] of Object.entries(engine.problems)) {
 			const path = key.slice(1);
 			const row = new Setting(modal.contentEl).setName(path).setDesc(reason);

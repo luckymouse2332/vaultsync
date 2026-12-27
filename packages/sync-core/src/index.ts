@@ -334,6 +334,17 @@ export class Engine {
 	private pull() {
 		return receive(this.s, this.net, () => this.save());
 	}
+	retryMoves() {
+		return this.run(async () => {
+			delete this.s.rejected;
+			await this.save();
+		});
+	}
+	private groupKey(batch: Pending[]) {
+		return JSON.stringify(
+			batch.map(({ op }) => [op.op, this.s.heads[op.file]?.rev]),
+		);
+	}
 	private async send(batch: Pending[], generation?: number) {
 		const s = this.s,
 			ops = batch.map((p) => p.op);
@@ -360,9 +371,11 @@ export class Engine {
 			if (!(err instanceof RemoteError)) throw err;
 			if (
 				err.code !== "Conflict" &&
-				!(ops.length > 1 && [404, 426].includes(err.status))
+				!(ops.length > 1 && [400, 404, 413, 426].includes(err.status))
 			)
 				throw err;
+			if (ops.length > 1 && ops[0])
+				(s.rejected ??= {})[ops[0].file] = this.groupKey(batch);
 			delete s.flight;
 			await this.save();
 			return false;
@@ -459,6 +472,8 @@ export class Engine {
 	}
 	private async publish(generation: number) {
 		const s = this.s;
+		for (const id of Object.keys(s.rejected ?? {}))
+			if (!s.queue[id]) delete s.rejected?.[id];
 		const pending = new Map(
 			Object.entries(s.queue).filter(
 				([f]) => !s.conflicts[f] && !this.blocked.has(f),
@@ -485,8 +500,30 @@ export class Engine {
 					return s.queue[e.file];
 				})
 				.filter((p): p is Pending => !!p);
-			if (group.length > 64) {
-				for (const e of group) this.problem(e.path, "移动组超过 64 项", e.file);
+			const key = group[0]?.file;
+			if (
+				group.length > 64 ||
+				new TextEncoder().encode(JSON.stringify(group)).length > 128 * 1024
+			) {
+				for (const e of group)
+					this.problem(
+						e.path,
+						"移动组超过 64 项或 128 KiB，请将环中一个文件改到空闲路径再同步",
+						e.file,
+					);
+				continue;
+			}
+			if (
+				group.length > 1 &&
+				(group.some((e) => !e.hash || !e.base || !active.has(e.file)) ||
+					(key && s.rejected?.[key] === this.groupKey(batch)))
+			) {
+				for (const e of group)
+					this.problem(
+						e.path,
+						"移动组被拒绝，请检查占用或升级服务后重试移动组",
+						e.file,
+					);
 				continue;
 			}
 			if (!(await this.send(batch, generation))) {
@@ -495,7 +532,13 @@ export class Engine {
 				await this.reconcile();
 				for (const e of group)
 					if (s.queue[e.file] && !s.conflicts[e.file])
-						this.problem(e.path, "路径被占用或服务端不支持移动组", e.file);
+						this.problem(
+							e.path,
+							group.length > 1
+								? "移动组被拒绝，请检查占用或升级服务后重试移动组"
+								: "远端路径被占用",
+							e.file,
+						);
 				for (const [id, p] of pending)
 					if (s.queue[id] !== p || s.conflicts[id]) pending.delete(id);
 			}

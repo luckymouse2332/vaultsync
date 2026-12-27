@@ -18,6 +18,7 @@ import {
 } from "../../packages/protocol/src";
 import { Disk, bytes, seeded } from "../simulation/client";
 import { Index } from "../../apps/obsidian-plugin/src/journal";
+import { nextGroup, makeOp } from "../../packages/sync-core/src/planner";
 import type { DataAdapter } from "obsidian";
 
 const id = () => crypto.randomUUID();
@@ -149,6 +150,75 @@ function* permutations(items: string[]): Generator<string[]> {
 		for (const rest of permutations(items.filter((v) => v !== x)))
 			yield [x, ...rest];
 }
+test("M0.1 H1 independent SCCs, prefix chain and external blockers", () => {
+	const live = new Map(
+		["dir", "b", "c", "d", "tail", "end"].map((x) => [x, x]),
+	);
+	const remaining = [
+		["new", "dir/new"],
+		["end", "tail"],
+		["tail", "dir/tail"],
+		["b", "dir/b"],
+		["dir", "b"],
+		["c", "d"],
+		["d", "c"],
+	].map(([f, p]) =>
+		makeOp(String(f), String(p), "h", f === "new" ? null : "r"),
+	);
+	const batches: string[][] = [];
+	while (remaining.length) {
+		const group = nextGroup(remaining, live);
+		expect(group.length).toBeGreaterThan(0);
+		batches.push(group.map((e) => e.file));
+		for (const e of group) {
+			remaining.splice(remaining.indexOf(e), 1);
+			live.set(e.file, e.path);
+		}
+	}
+	expect(batches).toEqual([
+		["b", "dir"],
+		["new"],
+		["tail"],
+		["end"],
+		["c", "d"],
+	]);
+	expect(nextGroup([makeOp("x", "dir", "h", null)], live)).toEqual([]);
+});
+test("M0.1 H1 group limit, persistent rejection, user retry and unrelated progress", async () => {
+	for (const size of [64, 65]) {
+		const l = new Ledger(),
+			a = peer(l);
+		for (let i = 0; i < size; i++) a.disk.write("p" + i, "same");
+		await a.engine.sync();
+		await a.engine.rename("p0", "tmp");
+		for (let i = 1; i < size; i++)
+			await a.engine.rename("p" + i, "p" + (i - 1));
+		await a.engine.rename("tmp", "p" + (size - 1));
+		const moves = a.net.moves;
+		let calls = 0;
+		a.net.moves = async () => {
+			calls++;
+			throw new RemoteError(409, "Conflict");
+		};
+		await a.engine.sync();
+		a.restart();
+		a.disk.write("free", "other");
+		await a.engine.sync();
+		expect(calls).toBe(size === 64 ? 1 : 0);
+		expect(l.log.at(-1)?.path).toBe("free");
+		expect(Object.keys(a.engine.problems)).toHaveLength(size);
+		a.net.moves = moves;
+		if (size === 64) await a.engine.retryMoves();
+		else {
+			a.disk.files.delete("p0");
+			a.disk.write("vacant", "same");
+			await a.engine.rename("p0", "vacant");
+		}
+		await a.engine.sync();
+		expect(a.engine.problems).toEqual({});
+		expect(l.log).toHaveLength(size * 2 + 1);
+	}
+}, 20000);
 test("I1–10 seeded multi-client edits, offline catchup, rename, deletion and restart", async () => {
 	const count = Number(process.env.VAULTSYNC_SEEDS ?? 100);
 	if (!Number.isSafeInteger(count) || count < 100)

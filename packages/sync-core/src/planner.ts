@@ -51,18 +51,55 @@ export function nextGroup<T extends Op>(
 		if (!deps.size) return [item];
 		waiting.set(item.file, deps);
 	}
-	for (const item of items) {
-		const group = new Set([item.file]);
-		let closed = true;
-		for (const f of group) {
-			const deps = waiting.get(f);
-			if (!deps) {
-				closed = false;
-				break;
+	// Iterative Tarjan: edges point to owners that must vacate first.
+	// Only sinks of the condensation DAG may run. External owners block a sink.
+	const order = new Map<string, number>(),
+		low = new Map<string, number>();
+	const active = new Set<string>(),
+		stack: string[] = [];
+	function visit(id: string) {
+		order.set(id, order.size);
+		low.set(id, order.size - 1);
+		active.add(id);
+		stack.push(id);
+		return { id, edges: waiting.get(id)?.values() };
+	}
+	for (const root of waiting.keys()) {
+		if (order.has(root)) continue;
+		const frames = [visit(root)];
+		while (frames.length) {
+			const frame = frames.at(-1);
+			if (!frame) break;
+			const { id } = frame;
+			const next = frame.edges?.next();
+			if (next && !next.done) {
+				const d = next.value;
+				if (!waiting.has(d)) continue;
+				if (!order.has(d)) frames.push(visit(d));
+				else if (active.has(d))
+					low.set(id, Math.min(Number(low.get(id)), Number(order.get(d))));
+				continue;
 			}
-			for (const d of deps) group.add(d);
+			frames.pop();
+			const parent = frames.at(-1)?.id;
+			if (parent)
+				low.set(parent, Math.min(Number(low.get(parent)), Number(low.get(id))));
+			if (low.get(id) !== order.get(id)) continue;
+			const group = new Set<string>();
+			while (stack.length) {
+				const f = stack.pop();
+				if (!f) throw Error("Invalid dependency");
+				active.delete(f);
+				group.add(f);
+				if (f === id) break;
+			}
+			if (
+				[...group].every((f) =>
+					[...(waiting.get(f) ?? [])].every((d) => group.has(d)),
+				)
+			)
+				return items.filter((e) => group.has(e.file));
 		}
-		if (closed) return items.filter((e) => group.has(e.file));
 	}
 	return [];
 }
