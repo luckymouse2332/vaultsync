@@ -232,7 +232,9 @@ export class Engine {
 			live = owners(s);
 		const held = Object.values(s.held);
 		const reserved = new Set(
-			held.flatMap((x) => x.steps.flatMap((t) => [t.from, t.to])),
+			held.flatMap((x) =>
+				x.steps.flatMap((t) => [pathKey(t.from), pathKey(t.to)]),
+			),
 		);
 		for (const { local, remote } of Object.values(s.conflicts)) {
 			const old = s.base[remote.file];
@@ -242,7 +244,9 @@ export class Engine {
 				!s.moves[remote.file] &&
 				old.path !== local.op.path
 			) {
-				reserved.add(old.path);
+				const origin = localPath(s, remote.file, old.path);
+				if (pathKey(origin) !== pathKey(local.op.path))
+					reserved.add(pathKey(origin));
 				live.set(remote.file, local.op.path);
 			}
 		}
@@ -297,7 +301,7 @@ export class Engine {
 		for (const path of paths) {
 			const file = byPath.get(path) ?? uid();
 			if (
-				reserved.has(path) ||
+				reserved.has(pathKey(path)) ||
 				this.blocked.has(file) ||
 				s.problems[`/${path}`]
 			) {

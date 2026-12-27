@@ -1001,3 +1001,34 @@ test("M0.1 L2 watcher delete/create cannot mint a new identity over an unexplain
 	expect(l.log).toHaveLength(2);
 	expect(l.log.at(-1)).toMatchObject({ file: l.log[0]?.file, path: "new" });
 });
+
+test("M0.1 H3/M1 physical alias of a reserved old path cannot be re-uploaded during conflict review", async () => {
+	const l = new Ledger(),
+		a = peer(l),
+		b = peer(l);
+	a.disk.write("notes/old.md", "one");
+	await a.engine.sync();
+	await b.engine.sync();
+	const old = l.log[0],
+		s = await b.disk.load();
+	if (!old || !s) throw Error("missing original");
+	s.locations[old.file] = "Notes/old.md";
+	await b.disk.save(s);
+	b.disk.files.delete("notes/old.md");
+	b.disk.write("Notes/old.md", "one");
+	b.disk.write("Notes/new.md", "local");
+	a.disk.files.delete("notes/old.md");
+	a.disk.write("notes/New.md", "remote");
+	await a.engine.rename("notes/old.md", "notes/New.md");
+	await a.engine.sync();
+	const [conflict] = await b.engine.sync();
+	if (!conflict) throw Error("no conflict");
+	b.restart();
+	await b.engine.sync();
+	expect(l.log).toHaveLength(2);
+	await b.engine.keepBoth(conflict);
+	await a.engine.sync();
+	expect(l.log).toHaveLength(3);
+	expect(b.disk.files.size).toBe(2);
+	expect(b.disk.files.get("notes/New.md")).toEqual(bytes("remote"));
+});
