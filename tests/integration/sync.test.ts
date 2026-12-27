@@ -18,6 +18,7 @@ import vectors from "../fixtures/v1.json";
 
 const secret = crypto.randomUUID();
 let child: ChildProcess, dir: string, url: string;
+const groups: string[] = [];
 async function start(dbName = "test.sqlite") {
 	child = spawn(
 		`target/debug/vaultsync${process.platform === "win32" ? ".exe" : ""}`,
@@ -39,7 +40,16 @@ async function start(dbName = "test.sqlite") {
 			throw Error("server exited");
 		}),
 	]);
-	child.stdout.resume();
+	let remainder = "";
+	child.stdout.on("data", (chunk: Buffer) => {
+		const lines = (remainder + chunk.toString()).split("\n");
+		remainder = lines.pop() ?? "";
+		for (const line of lines) {
+			if (!line.includes("committed group")) continue;
+			const { fields } = JSON.parse(line);
+			if (fields.message === "committed group") groups.push(fields.group);
+		}
+	});
 	url = `http://${JSON.parse(out.toString().split("\n")[0]).fields.address}`;
 	expect((await fetch(`${url}/health`)).ok).toBe(true);
 }
@@ -244,6 +254,9 @@ test("H-4 atomic swap, stale member rollback, replay and old reader gate", async
 		).status,
 	).toBe(426);
 	expect(await a.net.changes(2)).toEqual(ack);
+	await vi.waitFor(() =>
+		expect(groups.filter((group) => group === ops[0]?.op)).toHaveLength(1),
+	);
 });
 test("binary, empty, Unicode, edit, rename identity, delete, no echo or clock ordering", async () => {
 	const pair = await create(),

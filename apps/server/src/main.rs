@@ -248,6 +248,7 @@ async fn submit_group(
     let key = v.clone();
     let (events, new) = s.run(move |db| db::commit(db, &key, d, ops, true)).await?;
     if new {
+        tracing::info!(vault=%v, group=%events[0].change.op, sequence=events[0].seq, size=events.len(), "committed group");
         let _ = s.events.send((v, events[0].device.clone()));
     }
     Ok(Json(events))
@@ -427,10 +428,6 @@ async fn main() {
     if usage.1 >= 1024 * 1024 * 1024 {
         tracing::warn!("object storage exceeds 1 GiB; check free space and backups")
     }
-    use hyper_util::{
-        rt::{TokioIo, TokioTimer},
-        service::TowerToHyperService,
-    };
     let connections = Arc::new(Semaphore::new(128));
     let mut tasks = tokio::task::JoinSet::new();
     let signal = async {
@@ -454,22 +451,17 @@ async fn main() {
         let Ok(slot) = connections.clone().try_acquire_owned() else {
             continue;
         };
-        let service = TowerToHyperService::new(app.clone());
+        let router = app.clone();
         let mut done = stop.clone();
         tasks.spawn(async move {
             let _slot = slot;
-            let connection = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(5))
-                .max_buf_size(32768)
-                .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades();
-            tokio::pin!(connection);
-            tokio::select! {
-            _=&mut connection=>{},
-            _=done.changed()=>{connection.as_mut().graceful_shutdown();let _=connection.await;},
-            _=tokio::time::sleep(Duration::from_secs(120))=>{}
-            }
+            serve_http(stream, router, async move {
+                tokio::select! {
+                    _=done.changed()=>{},
+                    _=tokio::time::sleep(Duration::from_secs(120))=>{}
+                }
+            })
+            .await;
         });
     }
     drop(listener);
@@ -479,4 +471,68 @@ async fn main() {
     })
     .await;
     tracing::info!("shutdown");
+}
+
+async fn serve_http(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    router: Router,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    use hyper_util::{
+        rt::{TokioIo, TokioTimer},
+        service::TowerToHyperService,
+    };
+
+    let connection = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .max_buf_size(32768)
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .with_upgrades();
+    tokio::pin!(connection);
+    tokio::select! {
+        _=&mut connection=>{},
+        _=stop=>{
+            connection.as_mut().graceful_shutdown();
+            // Bound the lifetime of slow readers while allowing a full upload deadline.
+            let _=tokio::time::timeout(Duration::from_secs(65),connection).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn keep_alive_expiry_drains_active_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, server) = tokio::io::duplex(2048);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let stop = started.clone();
+    let app = Router::new().route(
+        "/",
+        post(move |body: Body| async move {
+            started.notify_one();
+            let data = axum::body::to_bytes(body, 16).await.unwrap();
+            assert_eq!(data, "data");
+            "drained"
+        }),
+    );
+    let (expired, wait) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve_http(server, app, async move {
+        stop.notified().await;
+        expired.send(()).unwrap();
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\n\r\nd")
+            .await
+            .unwrap();
+        wait.await.unwrap();
+        client.write_all(b"ata").await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.ends_with("drained"));
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
