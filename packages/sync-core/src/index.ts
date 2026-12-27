@@ -67,6 +67,7 @@ export class Engine {
 	private expected = new Map<string, string | null>();
 	private blocked = new Set<string>();
 	problems: Record<string, string> = {};
+	recovery: string[] = [];
 	private missing = new Map<string, string>();
 	constructor(
 		private fs: Files,
@@ -100,6 +101,22 @@ export class Engine {
 				return await fn();
 			} finally {
 				this.problems = { ...this.s.problems };
+				this.recovery = Object.values(this.s.held).map((plan) => {
+					const hints = {
+						download: "恢复连接或修复远端对象",
+						editor: "保存并关闭相关标签页",
+						storage: "检查可用空间、权限、编码和恢复副本",
+						evidence:
+							"先备份现场，核对下列原件、中转路径和目标。保留额外编辑后恢复缺失原件或移开占用者",
+					};
+					return [
+						hints[plan.wait ?? "evidence"],
+						...plan.steps.map(
+							(step, i) =>
+								`${i < plan.done ? "已核验" : i === plan.done ? "待复核" : "待执行"} · ${step.from} → ${step.to} · ${step.before ?? "空"} → ${step.after ?? "空"}`,
+						),
+					].join("\n");
+				});
 			}
 		});
 		this.serial = task.catch(() => {
@@ -375,8 +392,10 @@ export class Engine {
 				!(ops.length > 1 && [400, 404, 413, 426].includes(err.status))
 			)
 				throw err;
-			if (ops.length > 1 && ops[0])
-				(s.rejected ??= {})[ops[0].file] = this.groupKey(batch);
+			if (ops.length > 1 && ops[0]) {
+				s.rejected ??= {};
+				s.rejected[ops[0].file] = this.groupKey(batch);
+			}
 			delete s.flight;
 			await this.save();
 			return false;
@@ -547,6 +566,131 @@ export class Engine {
 		}
 	}
 
+	// All previous steps are durable. The active step may also have run, even at done=0.
+	// Re-evaluate its physical evidence before fetching or replacing a stale target.
+	private async revalidate(plan: Intent) {
+		const s = this.s;
+		const step = plan.steps[plan.done] ?? plan.steps.at(-1);
+		if (!step || plan.resolution) return false;
+		const target = plan.targets.find((e) => e.file === step.file);
+		const head = s.heads[step.file];
+		if (!target || !head || head.seq < target.seq)
+			throw Error("Missing recovery head");
+		if (step.kind === "move" && plan.done === 0) {
+			// No prefix to undo. Both ends of the first move must still prove it
+			// has not run; never infer this merely from a zero progress count.
+			const original = await this.hash(step.from);
+			if (
+				original &&
+				!(await this.hash(step.to)) &&
+				(original !== step.before ||
+					plan.targets.some((e) => s.heads[e.file]?.rev !== e.rev))
+			) {
+				if (plan.started && original !== step.before) return false;
+				this.full = true;
+				return true;
+			}
+		}
+		if (step.kind !== "replace" || step.from !== step.to) return false;
+		const source = await this.hash(step.from);
+		if (
+			source === step.after &&
+			(plan.started || plan.done === plan.steps.length)
+		)
+			return false;
+		const base = s.base[step.file];
+		const single =
+			plan.steps.length === 1 &&
+			plan.targets.length === 1 &&
+			!s.moves[step.file] &&
+			!s.removed[step.file] &&
+			!s.suspect[step.file] &&
+			(!base?.hash ||
+				(base.hash === step.before &&
+					localPath(s, step.file, base.path) === step.from));
+		if (single && !source && step.before && !plan.started && !plan.done) {
+			this.full = true;
+			return true;
+		}
+		const moved =
+			plan.targets.length === 1 &&
+			plan.done > 0 &&
+			plan.steps[plan.done] === step &&
+			plan.steps
+				.slice(0, plan.done)
+				.every((t) => t.kind === "move" && t.file === step.file) &&
+			plan.steps[plan.done - 1]?.to === step.from &&
+			!s.moves[step.file] &&
+			!s.removed[step.file] &&
+			!s.suspect[step.file];
+		if (
+			(single || moved) &&
+			source !== step.before &&
+			source &&
+			validPath(head.path)
+		) {
+			if (moved) {
+				for (const prior of plan.steps.slice(0, plan.done))
+					if (
+						pathKey(prior.from) !== pathKey(step.from) &&
+						(await this.hash(prior.from)) !== null
+					)
+						return false;
+			}
+			// Even if an earlier write completed, preserve the currently visible third
+			// version and reconcile explicitly. Never retry the write over an edit.
+			const data = await this.fs.read(step.from);
+			if (!data || (await sha(data)) !== source)
+				throw new FileIssue("原件仍在变化");
+			await this.store.stage(source, data);
+			const physical = (await this.fs.actual?.(step.from)) ?? step.from;
+			if (moved) s.moves[step.file] = physical;
+			const local = {
+				op: makeOp(
+					step.file,
+					base?.hash && !moved ? base.path : physical,
+					source,
+					base?.rev ?? null,
+				),
+				blob: source,
+			};
+			s.queue[step.file] = local;
+			s.conflicts[step.file] = { local, remote: head };
+			return true;
+		}
+		if (
+			head.rev === target.rev ||
+			source !== step.before ||
+			plan.done >= plan.steps.length
+		)
+			return false;
+		if (single && !plan.done) {
+			// Only an unchanged preimage at the original location can be replanned.
+			this.dirty.add(step.from);
+			return true;
+		}
+		if (
+			plan.done &&
+			head.path === target.path &&
+			head.hash &&
+			step.after &&
+			step.before &&
+			plan.steps.slice(plan.done + 1).every((t) => t.file !== step.file)
+		) {
+			// Validate the whole installed prefix before retargeting a remaining write.
+			const installed = new Map<string, string | null>();
+			for (const t of plan.steps.slice(0, plan.done)) {
+				if (t.kind === "move") installed.set(t.from, null);
+				installed.set(t.to, t.after);
+			}
+			for (const [p, h] of installed)
+				if ((await this.hash(p)) !== h) return false;
+			step.after = head.hash;
+			plan.targets[plan.targets.indexOf(target)] = head;
+			delete plan.started;
+		}
+		return false;
+	}
 	private async execute(plan: Intent) {
 		const s = this.s;
 		const key = plan.targets[0]?.file;
@@ -555,6 +699,30 @@ export class Engine {
 		const fail = (err: unknown) => {
 			for (const e of plan.targets) this.problem(e.path, err, e.file);
 		};
+		const hold = async (reason: NonNullable<Intent["wait"]>, err: unknown) => {
+			fail(err);
+			plan.wait = reason;
+			s.held[key] = plan;
+			delete s.intent;
+			await this.save();
+			return false;
+		};
+		if (resume) {
+			let released = false;
+			try {
+				released = await this.revalidate(plan);
+			} catch (err) {
+				if (!(err instanceof FileIssue) && !this.fs.localFailure?.(err))
+					throw err;
+				return hold("evidence", err);
+			}
+			if (released) {
+				delete s.held[key];
+				delete s.intent;
+				await this.save();
+				return false;
+			}
+		}
 		if (!resume) {
 			// Preflight before claiming any path. Retain every original, including
 			// same-hash sources, and make the complete move graph durable.
@@ -596,6 +764,7 @@ export class Engine {
 			}
 		}
 		delete s.held[key];
+		delete plan.wait;
 		s.intent = plan;
 		await this.save();
 		for (; plan.done < plan.steps.length; ) {
@@ -603,39 +772,54 @@ export class Engine {
 			if (!step) throw Error("Invalid step");
 			const { from, to, before, after, kind } = step;
 			const recovery = plan.started;
-			plan.started = true;
-			await this.save();
 			let data: Uint8Array | null = null;
-			if (kind === "replace" && after) {
+			let applied = false;
+			try {
+				applied =
+					!!recovery &&
+					(await this.hash(to)) === after &&
+					(kind === "replace" || (await this.hash(from)) === null);
+			} catch (err) {
+				if (!this.fs.localFailure?.(err)) throw err;
+				return hold("storage", err);
+			}
+			if (!applied && kind === "replace" && after) {
 				try {
 					data = await this.net.get(after);
+					if ((await sha(data)) !== after) throw Error("Invalid download");
 				} catch (err) {
 					if (
+						!resume &&
 						!(err instanceof RemoteError && err.code === "Missing") &&
 						!(err instanceof Error && err.message === "Invalid download")
 					)
 						throw err;
-					fail(err);
-					s.held[key] = plan;
-					delete s.intent;
-					await this.save();
-					return false;
+					return hold("download", err);
 				}
 			}
+			let saving = false;
 			this.check();
 			try {
 				if (
 					this.fs.editable?.(from) === false ||
 					this.fs.editable?.(to) === false
 				)
-					throw new FileIssue("正在编辑，稍后重试");
+					return hold("editor", "正在编辑，稍后重试");
 				const source = await this.hash(from);
 				const dest = kind === "move" ? await this.hash(to) : source;
 				const already =
-					recovery && dest === after && (kind === "replace" || source === null);
+					applied && dest === after && (kind === "replace" || source === null);
 				if (!already) {
-					if (source !== before || (kind === "move" && dest !== null))
+					if (
+						applied ||
+						source !== before ||
+						(kind === "move" && dest !== null)
+					)
 						throw new FileIssue("文件或路径占用已更改");
+					saving = true;
+					plan.started = true;
+					await this.save();
+					saving = false;
 					this.expected.set(from, null);
 					this.expected.set(to, after);
 					this.check();
@@ -648,14 +832,12 @@ export class Engine {
 				)
 					throw new FileIssue("写后验证失败");
 			} catch (err) {
-				if (!(err instanceof FileIssue) && !this.fs.localFailure?.(err))
+				if (
+					saving ||
+					(!(err instanceof FileIssue) && !this.fs.localFailure?.(err))
+				)
 					throw err;
-				fail(err);
-				if (plan.done || !(err instanceof FileIssue) || recovery)
-					s.held[key] = plan;
-				delete s.intent;
-				await this.save();
-				return false;
+				return hold(err instanceof FileIssue ? "evidence" : "storage", err);
 			} finally {
 				this.expected.delete(from);
 				this.expected.delete(to);
@@ -668,11 +850,7 @@ export class Engine {
 			const f = e.file;
 			const final = plan.steps.filter((step) => step.file === f).at(-1);
 			if (final && (await this.hash(final.to)) !== final.after) {
-				fail("提交基线前文件已变化，请核对恢复记录");
-				s.held[key] = plan;
-				delete s.intent;
-				await this.save();
-				return false;
+				return hold("evidence", "提交基线前文件已变化，请核对恢复记录");
 			}
 		}
 		for (const e of plan.targets) {
@@ -697,8 +875,9 @@ export class Engine {
 		s.problems = {};
 		if (s.intent || s.resolution || s.flight || Object.keys(s.held).length) {
 			await this.pull();
+			const waiting = Object.values(s.held);
 			if (s.intent) await this.execute(s.intent);
-			for (const held of Object.values(s.held)) await this.execute(held);
+			for (const held of waiting) await this.execute(held);
 			if (s.resolution && !this.blocked.has(s.resolution.file))
 				await this.finish(s.resolution);
 			if (s.flight) await this.send(s.flight);

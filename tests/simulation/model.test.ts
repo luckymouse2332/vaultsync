@@ -188,12 +188,11 @@ test("M0.1 H1 group limit, persistent rejection, user retry and unrelated progre
 	for (const size of [64, 65]) {
 		const l = new Ledger(),
 			a = peer(l);
-		for (let i = 0; i < size; i++) a.disk.write("p" + i, "same");
+		for (let i = 0; i < size; i++) a.disk.write(`p${i}`, "same");
 		await a.engine.sync();
 		await a.engine.rename("p0", "tmp");
-		for (let i = 1; i < size; i++)
-			await a.engine.rename("p" + i, "p" + (i - 1));
-		await a.engine.rename("tmp", "p" + (size - 1));
+		for (let i = 1; i < size; i++) await a.engine.rename(`p${i}`, `p${i - 1}`);
+		await a.engine.rename("tmp", `p${size - 1}`);
 		const moves = a.net.moves;
 		let calls = 0;
 		a.net.moves = async () => {
@@ -798,7 +797,7 @@ test("M0.1 H4 lost single pointer never rewinds an authorized operation; broken 
 		await j.save(state);
 		state.flight = [{ op: makeOp(id(), "x", null, id()) }];
 		await j.save(state);
-		text.set("z-" + name, "{");
+		text.set(`z-${name}`, "{");
 		expect(await new Index(io, "z-").load()).toEqual(state);
 		text.set("z-log2", "{");
 		const snapshot = [...text];
@@ -822,7 +821,7 @@ test("M0.1 H4 migration, checkpoint rollover and retirement tolerate torn writes
 						JSON.stringify({
 							generation: 2,
 							body,
-							digest: await sha(bytes("2:" + body)),
+							digest: await sha(bytes(`2:${body}`)),
 						}),
 					);
 				} else {
@@ -834,7 +833,7 @@ test("M0.1 H4 migration, checkpoint rollover and retirement tolerate torn writes
 				}
 				const write = io.write;
 				io.write = async (p, d) => {
-					if (p !== "x/j-" + name) return write(p, d);
+					if (p !== `x/j-${name}`) return write(p, d);
 					if (mode !== "before")
 						await write(p, mode === "torn" ? d.slice(0, d.length / 2) : d);
 					throw Error("interrupt");
@@ -861,3 +860,106 @@ test("M0.1 H4 migration, checkpoint rollover and retirement tolerate torn writes
 		}
 	}
 }, 30000);
+
+test("M0.1 H2 held exit within one retry, stale target after move, third version or already written", async () => {
+	for (const scenario of [
+		"blocked",
+		"moved",
+		"offline-edit",
+		"racing",
+		"written",
+		"moved-edit",
+		"editor",
+	]) {
+		const l = new Ledger(),
+			a = peer(l),
+			b = peer(l);
+		a.disk.write("doc", "one");
+		await a.engine.sync();
+		await b.engine.sync();
+		const path = scenario.startsWith("moved") ? "dest" : "doc";
+		if (path === "dest") {
+			a.disk.files.delete("doc");
+			await a.engine.rename("doc", path);
+		}
+		a.disk.write(path, "broken");
+		await a.engine.sync();
+		const original = b.disk.replace.bind(b.disk);
+		const get = b.net.get;
+		Object.assign(b.disk, { localFailure: () => true });
+		b.disk.replace = async (p, h, data) => {
+			if (scenario === "racing") b.disk.write(p, "third");
+			if (scenario === "written") await original(p, h, data);
+			throw Error("adapter interrupted");
+		};
+		if (scenario === "editor") {
+			let open = false;
+			Object.assign(b.disk, { editable: () => !open });
+			b.net.get = async (h) => {
+				open = true;
+				return get(h);
+			};
+		}
+		await b.engine.sync();
+		expect(b.engine.recovery).toHaveLength(1);
+		b.disk.replace = original;
+		Object.assign(b.disk, { editable: () => true });
+		const rejected = await sha(bytes("broken"));
+		b.net.get = async (h) => {
+			if (h === rejected && scenario !== "editor")
+				throw Error("obsolete fetch");
+			return get(h);
+		};
+		if (scenario.endsWith("-edit")) b.disk.write(path, "third");
+		if (scenario !== "editor") {
+			a.disk.write(path, "latest");
+			await a.engine.sync();
+		}
+		b.disk.write("free", "ok");
+		b.restart();
+		const [c] = await b.engine.sync(false);
+		expect(b.engine.recovery, scenario).toEqual([]);
+		expect(l.log.at(-1)?.path).toBe("free");
+		if (scenario === "racing" || scenario.endsWith("-edit")) {
+			if (!c) throw Error(`lost conflict ${scenario}`);
+			expect(c.remote.hash).toBe(await sha(bytes("latest")));
+			expect(b.disk.files.get(path)).toEqual(bytes("third"));
+			await b.engine.keepBoth(c);
+			expect([...b.disk.files.values()]).toContainEqual(bytes("third"));
+		} else expect(c).toBeUndefined();
+		expect(b.disk.files.get(path)).toEqual(
+			bytes(scenario === "editor" ? "broken" : "latest"),
+		);
+	}
+});
+test("M0.1 H2 ambiguous move preserves both paths and resumes after verified repair", async () => {
+	const l = new Ledger(),
+		a = peer(l),
+		b = peer(l);
+	a.disk.write("a", "A");
+	await a.engine.sync();
+	await b.engine.sync();
+	a.disk.files.delete("a");
+	a.disk.write("b", "A");
+	await a.engine.rename("a", "b");
+	await a.engine.sync();
+	const move = b.disk.move.bind(b.disk);
+	Object.assign(b.disk, { localFailure: () => true });
+	b.disk.move = async () => {
+		b.disk.write("b", "A");
+		throw Error("occupied");
+	};
+	await b.engine.sync();
+	b.disk.move = move;
+	b.restart();
+	b.disk.write("independent", "B");
+	await b.engine.sync();
+	expect(l.log.at(-1)?.path).toBe("independent");
+	expect(b.engine.recovery[0]).toContain("a → b");
+	expect(b.disk.files.has("a")).toBe(true);
+	b.disk.files.delete("b");
+	await b.engine.sync(false);
+	expect(b.engine.recovery).toEqual([]);
+	expect(b.disk.files.has("a")).toBe(false);
+	expect(b.disk.files.get("b")).toEqual(bytes("A"));
+});

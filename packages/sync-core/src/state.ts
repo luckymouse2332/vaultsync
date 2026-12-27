@@ -17,6 +17,7 @@ export type Intent = {
 	locations: Record<string, string>;
 	resolution?: boolean;
 	started?: boolean;
+	wait?: "download" | "editor" | "evidence" | "storage";
 };
 export type Resolution = {
 	file: string;

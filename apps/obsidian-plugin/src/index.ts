@@ -265,6 +265,16 @@ export default class VaultSync extends Plugin {
 		}
 		const modal = new Modal(this.app);
 		modal.setTitle(`VaultSync · ${this.status}`);
+		for (const details of engine.recovery) {
+			const row = new Setting(modal.contentEl).setName("恢复未完成的文件操作");
+			row.descEl.createEl("pre", { text: details });
+			row.addButton((btn) =>
+				btn.setButtonText("重新核对并继续").onClick(() => {
+					modal.close();
+					this.loop?.wake(0);
+				}),
+			);
+		}
 		if (
 			Object.values(engine.problems).some((reason) =>
 				reason.includes("重试移动组"),

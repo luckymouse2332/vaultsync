@@ -151,7 +151,7 @@ export class Index implements Persistence {
 			const old = await this.bytes(h);
 			const actual = await sha(old);
 			if (actual === h) return;
-			const evidence = this.prefix + "damaged-" + h + "-" + actual;
+			const evidence = `${this.prefix}damaged-${h}-${actual}`;
 			await this.adapter.writeBinary(evidence, new Uint8Array(old).buffer);
 			if (
 				(await sha(new Uint8Array(await this.adapter.readBinary(evidence)))) !==

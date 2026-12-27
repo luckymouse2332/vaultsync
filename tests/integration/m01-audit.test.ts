@@ -289,7 +289,7 @@ test("[M0.1 H-1] only the SCC moves together before dependent creation", async (
 		);
 });
 
-test("[M0.1 AUDIT H-2] interrupted single-file download followed by offline local edit traps file in s.held forever instead of creating a Conflict", async () => {
+test("[M0.1 H-2] offline edit after interrupted GET remains resolvable", async () => {
 	const { a, vault, joinToken } = await createPair();
 	a.disk.write("doc.md", "v1");
 	await a.sync();
@@ -319,16 +319,17 @@ test("[M0.1 AUDIT H-2] interrupted single-file download followed by offline loca
 	// While offline, user edits doc.md locally -> v2-local!
 	bDisk.write("doc.md", "v2-local");
 
-	// B reconnects and syncs: recovery=true traps the 0-progress replace plan in s.held[file] forever!
 	bEngine = new Engine(bDisk, bDisk, bNet);
-	const conflicts1 = await bEngine.sync();
-	expect(conflicts1).toHaveLength(0);
-	expect(bEngine.problems["/doc.md"]).toContain("文件或路径占用已更改");
-
-	// Subsequent syncs never convert it to a Conflict (keepBoth unavailable, permanently stuck in s.held)!
-	const conflicts2 = await bEngine.sync();
-	expect(conflicts2).toHaveLength(0);
-	expect(bEngine.problems["/doc.md"]).toContain("文件或路径占用已更改");
+	const [conflict] = await bEngine.sync();
+	if (!conflict) throw Error("missing offline conflict");
+	expect(bDisk.files.size).toBe(1);
+	expect((await bDisk.load())?.held).toEqual({});
+	expect(await bEngine.keepBoth(conflict)).toEqual([]);
+	await a.sync();
+	expect(await bDisk.snapshot()).toEqual(await a.disk.snapshot());
+	expect(
+		[...bDisk.files.values()].map((v) => new TextDecoder().decode(v)).sort(),
+	).toEqual(["v2-local", "v2-remote"]);
 });
 
 test("[M0.1 H-3] physical parent spelling survives conflict resolution", async () => {
