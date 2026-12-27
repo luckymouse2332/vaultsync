@@ -475,7 +475,7 @@ test("[M0.1 M-1] case collision does not resurrect old path", async () => {
 	expect(await a.net.changes(0)).toHaveLength(3);
 });
 
-test("[M0.1 AUDIT M-2] incremental scan(false) drops dirty flag after one transient read error and falsely reports clean sync", async () => {
+test("[M0.1 M-2] dirty file survives read failure until published", async () => {
 	const { a } = await createPair();
 	a.disk.write("note.md", "v1");
 	await a.engine.sync(true); // Initial full scan (sets this.full = false)
@@ -495,29 +495,28 @@ test("[M0.1 AUDIT M-2] incremental scan(false) drops dirty flag after one transi
 
 	await a.engine.sync(false);
 	expect(a.engine.problems["/note.md"]).toContain("EBUSY");
+	expect(a.engine.status([])).toContain("暂停");
 
-	// Next 30s incremental poll (sync(false)): clears problems, skips note.md because dirty was already emptied,
-	// reports 0 problems and 0 conflicts while "v2-unsynced" was never uploaded!
 	expect(await a.engine.sync(false)).toHaveLength(0);
 	expect(a.engine.problems).toEqual({});
 	const log = await a.net.changes(0);
-	expect(log).toHaveLength(1);
+	expect(log).toHaveLength(2);
+	expect(log[1]?.hash).toBe(await sha(bytes("v2-unsynced")));
+	expect(a.engine.status([])).toBe("已同步");
 });
 
-test("[M0.1 AUDIT M-3] VaultFiles fails on nested empty subfolders & torn backup copy; legacy FEFF tombstone never clears problem warning", async () => {
+test("[M0.1 M-3] empty trees, backup repair and historical isolation recover", async () => {
 	const root = await mkdtemp(join(dir, "vf-m3-"));
 	const { vault: obsVault, adapter } = createRealBackedObsidianVault(root);
 	const vf = new VaultFiles(obsVault);
 
 	// 1. Deleting "Project/Sub/note.md" leaves empty "Project/Sub" inside "Project",
-	// permanently blocking subsequent file creation at "Project" with "目录仍有内容 Project":
+
 	await vf.replace("Project/Sub/note.md", null, bytes("leaf"));
 	await vf.replace("Project/Sub/note.md", await sha(bytes("leaf")), null);
-	await expect(
-		vf.replace("Project", null, bytes("now-a-file")),
-	).rejects.toThrow("目录仍有内容 Project");
+	await vf.replace("Project", null, bytes("now-a-file"));
+	expect(await vf.read("Project")).toEqual(bytes("now-a-file"));
 
-	// 2. A partial/corrupt backup file in .vaultsync-recovery permanently blocks updating the live file:
 	await vf.replace("doc.bin", null, bytes("v1"));
 	const h1 = await sha(bytes("v1"));
 	const meta = JSON.stringify({ path: "doc.bin", hash: h1 });
@@ -525,11 +524,12 @@ test("[M0.1 AUDIT M-3] VaultFiles fails on nested empty subfolders & torn backup
 	await adapter.mkdir(".vaultsync-recovery");
 	await adapter.write(`${backupDest}.json`, meta);
 	await adapter.writeBinary(backupDest, new Uint8Array([9, 9]).buffer);
-	await expect(vf.replace("doc.bin", h1, bytes("v2"))).rejects.toThrow(
-		"恢复副本损坏",
+	await vf.replace("doc.bin", h1, bytes("v2"));
+	expect(await vf.read("doc.bin")).toEqual(bytes("v2"));
+	expect(await sha(new Uint8Array(await adapter.readBinary(backupDest)))).toBe(
+		h1,
 	);
 
-	// 3. Legacy FEFF path followed by its own tombstone still reports "旧日志路径隔离" in engine.problems forever:
 	const badId = crypto.randomUUID();
 	const oldRev = historyRevision({
 		v: 1,
@@ -560,5 +560,36 @@ test("[M0.1 AUDIT M-3] VaultFiles fails on nested empty subfolders & torn backup
 		subscribe: () => () => {},
 	});
 	await engine.sync();
-	expect(engine.problems["/CON\uFEFF.txt"]).toBe("旧日志路径隔离");
+	expect(engine.problems["/CON\uFEFF.txt"]).toBeUndefined();
+});
+
+test("M0.1 M3 refuse hidden leaves and concurrent insertions, preserve torn manifests", async () => {
+	const root = await mkdtemp(join(dir, "vf-tree-"));
+	const { vault, adapter } = createRealBackedObsidianVault(root);
+	const vf = new VaultFiles(vault);
+	await vf.replace("Project/Sub/leaf", null, bytes("original"));
+	const hash = await sha(bytes("original"));
+	await vf.replace("Project/Sub/leaf", hash, null);
+	await adapter.write("Project/Sub/.hidden", "keep");
+	await expect(vf.replace("Project", null, bytes("new"))).rejects.toThrow(
+		"目录仍有内容",
+	);
+	expect(await adapter.read("Project/Sub/.hidden")).toBe("keep");
+	await adapter.remove("Project/Sub/.hidden");
+	const remove = adapter.rmdir;
+	adapter.rmdir = async (p, r) => {
+		await adapter.write("Project/Sub/race", "do not remove");
+		await remove(p, r);
+	};
+	await expect(vf.replace("Project", null, bytes("new"))).rejects.toThrow();
+	expect(await adapter.read("Project/Sub/race")).toBe("do not remove");
+	const meta = JSON.stringify({ path: "doc.bin", hash });
+	const manifest = `.vaultsync-recovery/${await sha(bytes(meta))}.bin.json`;
+	await adapter.write(manifest, "{");
+	await vf.replace("doc.bin", null, bytes("original"));
+	await vf.replace("doc.bin", hash, bytes("updated"));
+	expect(await adapter.read(manifest)).toBe(meta);
+	expect(
+		await adapter.read(`${manifest}.damaged-${await sha(bytes("{"))}`),
+	).toBe("{");
 });

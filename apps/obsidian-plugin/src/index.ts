@@ -335,7 +335,7 @@ export default class VaultSync extends Plugin {
 						try {
 							const list = await engine.keepBoth(c);
 							if (this.engine !== engine) return;
-							this.update(list.length ? `冲突 ${list.length}` : "已同步", list);
+							this.update(engine.status(list), list);
 							if (list.length) this.review();
 						} catch (e) {
 							new Notice(String(e));

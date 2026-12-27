@@ -303,6 +303,7 @@ export class Engine {
 				this.blocked.has(file) ||
 				s.problems[`/${path}`]
 			) {
+				if (all || dirty.has(path)) this.dirty.add(path);
 				this.blocked.add(file);
 				continue;
 			}
@@ -339,12 +340,20 @@ export class Engine {
 					continue;
 				}
 				if (prior && same(prior.op, op) && prior.op.base === op.base) {
-					if (prior.blob) await staged(this.store, prior.blob);
+					if (prior.blob) {
+						try {
+							await staged(this.store, prior.blob);
+						} catch (err) {
+							if (prior.blob !== hash) throw err;
+							await this.store.stage(hash, data);
+						}
+					}
 					continue;
 				}
 				await this.store.stage(hash, data);
 				s.queue[file] = { op, blob: hash };
 			} catch (err) {
+				this.dirty.add(path);
 				this.problem(path, err, file);
 			}
 		}
@@ -451,6 +460,10 @@ export class Engine {
 				b = s.base[f],
 				p = s.queue[f];
 			if (this.blocked.has(f) || b?.rev === e.rev) continue;
+			if (!b && !e.hash && !p) {
+				s.base[f] = e;
+				continue;
+			}
 			if (!validPath(e.path)) {
 				this.problem(e.path, "旧日志路径隔离", f);
 				continue;
@@ -466,10 +479,6 @@ export class Engine {
 					delete s.removed[f];
 					delete s.moves[f];
 				} else s.conflicts[f] = { local: p, remote: e };
-				continue;
-			}
-			if (!b && !e.hash) {
-				s.base[f] = e;
 				continue;
 			}
 			pending.set(f, e);
@@ -902,6 +911,22 @@ export class Engine {
 	sync(force = true) {
 		return this.run(() => this.cycle(force));
 	}
+	status(conflicts: Conflict[]) {
+		const issues = Object.keys(this.problems).length;
+		if (conflicts.length) return `冲突 ${conflicts.length}`;
+		if (issues) return `暂停 ${issues}`;
+		if (
+			this.needsScan ||
+			this.dirty.size ||
+			this.s.intent ||
+			this.s.resolution ||
+			this.s.flight ||
+			Object.keys(this.s.queue).length ||
+			Object.keys(this.s.held).length
+		)
+			return "等待复核";
+		return "已同步";
+	}
 	keepBoth(c: Conflict) {
 		return this.run(async () => {
 			const file = c.remote.file;
@@ -1155,19 +1180,8 @@ export class Loop {
 				!this.lastFull || Date.now() - this.lastFull >= 15 * 60 * 1000;
 			const conflicts = await this.engine.sync(full);
 			if (full) this.lastFull = Date.now();
-			const issues = Object.keys(this.engine.problems).length;
 			this.failures = 0;
-			if (!this.stopped)
-				this.status(
-					this.engine.needsScan
-						? "等待复核"
-						: conflicts.length
-							? `冲突 ${conflicts.length}`
-							: issues
-								? `暂停 ${issues}`
-								: "已同步",
-					conflicts,
-				);
+			if (!this.stopped) this.status(this.engine.status(conflicts), conflicts);
 		} catch (err) {
 			delay =
 				Math.min(60000, 1000 * 2 ** Math.min(this.failures++, 6)) *

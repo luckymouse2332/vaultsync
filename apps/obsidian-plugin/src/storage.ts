@@ -48,10 +48,32 @@ export class VaultFiles implements Files {
 	async actual(path: string) {
 		return (await this.entry(path))?.path ?? path;
 	}
-	private async empty(folder: TFolder) {
+	private async empty(folder: TFolder, remove = false) {
 		const disk = await this.vault.adapter.list(folder.path);
-		if (folder.children.length || disk.files.length || disk.folders.length)
+		if (
+			disk.files.length ||
+			folder.children.some(
+				(x) => !(x instanceof TFolder) || !disk.folders.includes(x.path),
+			)
+		)
 			throw Error(`目录仍有内容 ${folder.path}`);
+		for (const path of disk.folders) {
+			if (
+				!validPath(path) ||
+				path.slice(0, path.lastIndexOf("/")) !== folder.path
+			)
+				throw Error(`目录仍有内容 ${folder.path}`);
+			const child = this.vault.getAbstractFileByPath(path);
+			if (!(child instanceof TFolder) || child.path !== path)
+				throw Error(`目录仍有内容 ${folder.path}`);
+			await this.empty(child, remove);
+		}
+		if (remove) {
+			const current = await this.vault.adapter.list(folder.path);
+			if (current.files.length || current.folders.length)
+				throw Error(`目录仍有内容 ${folder.path}`);
+			await this.vault.adapter.rmdir(folder.path, false);
+		}
 	}
 	async read(path: string) {
 		const f = await this.entry(path);
@@ -79,8 +101,7 @@ export class VaultFiles implements Files {
 		const existing = await this.entry(p);
 		if (existing instanceof TFolder) {
 			await this.empty(existing);
-			// Non-recursive removal must fail if a hidden child appears concurrently.
-			await this.vault.adapter.rmdir(existing.path, false);
+			await this.empty(existing, true);
 		}
 		if (await this.vault.adapter.exists(p)) throw Error(`目标已存在 ${p}`);
 		return p;
@@ -134,17 +155,26 @@ export class VaultFiles implements Files {
 			console.warn("VaultSync 恢复副本已达 1 GiB，请核对可用空间和备份");
 		const meta = JSON.stringify({ path, hash: h });
 		const dest = `${root}/${await sha(new TextEncoder().encode(meta))}.bin`;
-		if (await a.exists(dest)) {
-			if (
-				(await a.read(`${dest}.json`)) !== meta ||
-				(await sha(new Uint8Array(await a.readBinary(dest)))) !== h
-			)
-				throw Error("恢复副本损坏，请核对原件");
-			return;
+		if ((await sha(data)) !== h) throw Error("原件摘要不符");
+		const preserve = async (path: string) => {
+			const old = await a.readBinary(path);
+			const digest = await sha(new Uint8Array(old));
+			const copy = `${path}.damaged-${digest}`;
+			await a.writeBinary(copy, old);
+			if ((await sha(new Uint8Array(await a.readBinary(copy)))) !== digest)
+				throw Error("无法保留损坏备份");
+		};
+		const manifest = `${dest}.json`;
+		const exists = await a.exists(manifest);
+		if (!exists || (await a.read(manifest)) !== meta) {
+			if (exists) await preserve(manifest);
+			await a.write(manifest, meta);
+			if ((await a.read(manifest)) !== meta) throw Error("恢复清单校验失败");
 		}
-		await a.write(`${dest}.json`, meta);
-		if ((await a.read(`${dest}.json`)) !== meta)
-			throw Error("恢复清单校验失败");
+		if (await a.exists(dest)) {
+			if ((await sha(new Uint8Array(await a.readBinary(dest)))) === h) return;
+			await preserve(dest);
+		}
 		await a.writeBinary(dest, new Uint8Array(data).buffer);
 		if ((await sha(new Uint8Array(await a.readBinary(dest)))) !== h)
 			throw Error("恢复副本校验失败");
