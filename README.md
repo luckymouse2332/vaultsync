@@ -84,7 +84,7 @@ node tests/integration/compose.mjs
 
 ## 进一步阅读
 
-- [M0.2 逐项修复与测试证据](docs/M0.2.md) · [客户端提交与恢复](docs/adr/0003-m02.md)
+- [M0.2 验收基线](docs/audit/BASELINES.md) · [独立审查原文](docs/audit/M0.2-original.md) · [逐项修复与测试证据](docs/M0.2.md) · [客户端提交与恢复](docs/adr/0003-m02.md)
 
 - [M0.1 修复与验证](docs/M0.1.md) · [原审查](docs/audit/M0-original.md) · [已确认计划](docs/audit/M0.1-plan.md)
 - [M0 开发报告](docs/M0.md) · [后续计划](docs/roadmap.md)
