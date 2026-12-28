@@ -104,6 +104,11 @@ module.exports=class extends Plugin{
  leaf.openFile(file).then(()=>{this.leaf=leaf;this.app.vault.adapter.write(".opened",file.path)})
  }
  if(this.leaf&&!this.editing){
+ if(this.leaf.view.editor.getValue()==="refreshed")this.app.vault.adapter.write(".refreshed","yes")
+ if(this.app.vault.getFileByPath("editor.md") && !this.blurred){
+ this.blurred=true
+ this.leaf.view.editor.blur()
+ }
  this.app.vault.adapter.exists(".edit").then(go=>{
  if(!go||this.editing)return
  this.editing=true
@@ -111,7 +116,32 @@ module.exports=class extends Plugin{
  this.app.vault.adapter.write(".edited",this.leaf.view.file.path)
  })
  }
- const s=Array.from(document.querySelectorAll(".status-bar-item")).find(x=>x.textContent.startsWith("VaultSync"))?.textContent||"unknown"
+ const bar=Array.from(document.querySelectorAll(".status-bar-item")).find(x=>x.textContent.startsWith("VaultSync"))
+ const s=bar?.textContent||"unknown"
+ if(bar && !this.statusObserver){
+ this.statusObserver=new MutationObserver(()=>{
+ if(bar.textContent.includes("等待复核"))this.app.vault.adapter.write(".unexpected-review","seen")
+ })
+ this.statusObserver.observe(bar,{childList:true,subtree:true,characterData:true})
+ this.register(()=>this.statusObserver.disconnect())
+ }
+ if(!this.checked && s.includes("已同步") && this.app.vault.getFileByPath("test.md")){
+ const docs=new Set([document,activeDocument,this.panelDoc].filter(Boolean))
+ const button=Array.from(docs).flatMap(doc=>Array.from(doc.querySelectorAll("button"))).find(b=>b.textContent==="立即同步")
+ const panel=button?.closest(".modal")
+ if(!button && !this.requested && !this.openedPanel){
+ this.panelDoc=activeDocument
+ this.openedPanel=true
+ bar.click()
+ }
+ if(button && !this.requested){
+ button.click()
+ this.requested=button.textContent==="同步中…"
+ }else if(panel && this.requested && ["上次同步成功","远端文件","本地待提交","冲突","最近变更","test.md","已接收 1 条变更"].every(t=>panel.textContent.includes(t))){
+ this.checked=true
+ this.app.vault.adapter.write(".overview","ok")
+ }
+ }
  this.app.vault.adapter.write(".probe",s.replace(/[a-f0-9-]{18,}/gi,"[redacted]").slice(0,150))
  },500))}
 }`,
@@ -142,6 +172,12 @@ module.exports=class extends Plugin{
 		(await changes()).some((x) => x.path === "test.md"),
 	);
 	const first = (await changes()).find((x) => x.path === "test.md");
+	await until(
+		"status overview and manual sync",
+		async () =>
+			(await readFile(join(vault, ".overview"), "utf8").catch(() => "")) ===
+			"ok",
+	);
 	assert.equal(
 		await (
 			await call(`${base}/objects/${first.hash}`, other.token, "GET")
@@ -198,6 +234,8 @@ module.exports=class extends Plugin{
 	);
 	await sleep(1200);
 	assert.equal((await changes()).length, 5);
+	assert.equal((await readdir(vault)).includes(".unexpected-review"), false);
+	console.log("no review status for normal remote writes OK");
 	console.log("no echo OK");
 	const closed = once(desktop, "exit");
 	desktop.kill("SIGKILL");
@@ -230,16 +268,28 @@ module.exports=class extends Plugin{
 		"real Markdown tab open",
 		async () => (await read(".opened")) === "editor.md",
 	);
+	const refresh = await push(
+		editor.file,
+		editor.path,
+		Buffer.from("refreshed"),
+		editor.rev,
+	);
+	await until(
+		"idle tab refreshes without closing",
+		async () =>
+			(await read(".refreshed")) === "yes" &&
+			(await read("editor.md")) === "refreshed",
+	);
 	await push(
 		editor.file,
 		"remote-name.md",
 		Buffer.from("incoming"),
-		editor.rev,
+		refresh.rev,
 	);
 	await until("open tab defers remote move", async () =>
 		(await read(".probe")).includes("暂停"),
 	);
-	assert.equal(await read("editor.md"), "initial");
+	assert.equal(await read("editor.md"), "refreshed");
 	await writeFile(join(vault, ".edit"), "1");
 	await until(
 		"active editor preserves original path",
@@ -250,7 +300,7 @@ module.exports=class extends Plugin{
 	await until("conflict shown", async () =>
 		(await read(".probe")).includes("冲突"),
 	);
-	assert.equal((await changes()).length, 9);
+	assert.equal((await changes()).length, 10);
 } finally {
 	if (desktop && desktop.exitCode === null) desktop.kill();
 	server.kill();

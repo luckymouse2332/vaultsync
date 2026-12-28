@@ -19,10 +19,13 @@ export class VaultFiles implements Files {
 	private backupBytes?: number;
 	constructor(
 		private vault: Vault,
-		private isOpen: (path: string) => boolean = () => false,
+		private isOpen: (path: string, original?: string) => boolean = () => false,
 	) {}
-	editable(path: string) {
-		return !this.isOpen(path);
+	editable(path: string, original?: Uint8Array) {
+		if (!this.isOpen(path)) return true;
+		if (!original || !path.toLowerCase().endsWith(".md")) return false;
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(original);
+		return !this.isOpen(path, text);
 	}
 	async list() {
 		return this.vault.getFiles().map((f) => f.path);
@@ -106,13 +109,18 @@ export class VaultFiles implements Files {
 		if (await this.vault.adapter.exists(p)) throw Error(`目标已存在 ${p}`);
 		return p;
 	}
-	private async verify(file: TFile, path: string, hash: string) {
+	private async verify(
+		file: TFile,
+		path: string,
+		hash: string,
+		original?: Uint8Array,
+	) {
 		if (
 			file.path !== path ||
-			this.isOpen(path) ||
+			!this.editable(path, original) ||
 			(await sha(new Uint8Array(await this.vault.readBinary(file)))) !== hash ||
 			file.path !== path ||
-			this.isOpen(path)
+			!this.editable(path, original)
 		)
 			throw Error(`原件已变更或正在编辑 ${path}`);
 	}
@@ -196,13 +204,23 @@ export class VaultFiles implements Files {
 	) {
 		const file = await this.entry(path),
 			before = await this.read(path);
-		if ((before ? await sha(before) : null) !== expected || this.isOpen(path))
+		const original =
+			body &&
+			before &&
+			file instanceof TFile &&
+			file.extension.toLowerCase() === "md"
+				? before
+				: undefined;
+		if (
+			(before ? await sha(before) : null) !== expected ||
+			!this.editable(path, original)
+		)
 			throw Error(`文件已经更改或正在编辑 ${path}`);
 		if (file instanceof TFile && before && expected) {
 			path = this.physical(file, path);
-			if (this.isOpen(path)) throw Error("笔记正在编辑");
+			if (!this.editable(path, original)) throw Error("笔记正在编辑");
 			await this.backup(path, before, expected);
-			await this.verify(file, path, expected);
+			await this.verify(file, path, expected, original);
 			if (!body) {
 				await this.vault.delete(file);
 				return;
@@ -218,7 +236,7 @@ export class VaultFiles implements Files {
 					if (
 						(current !== old && current !== old.replace(/^\uFEFF/, "")) ||
 						file.path !== path ||
-						this.isOpen(path)
+						!this.editable(path, original)
 					)
 						throw Error("编辑冲突");
 					return next;

@@ -1,9 +1,16 @@
-import { expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Index } from "../../apps/obsidian-plugin/src/journal";
 import { initial, Http } from "../../packages/sync-core/src";
 import { sha } from "../../packages/protocol/src";
 import type { App, PluginManifest, DataAdapter } from "obsidian";
 import VaultSync from "../../apps/obsidian-plugin/src";
+beforeEach(() => {
+	vi.stubGlobal("document", new EventTarget());
+	vi.stubGlobal("window", new EventTarget());
+});
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
 const mock = vi.hoisted(() => ({
 	request: vi.fn(),
 	notices: vi.fn(),
@@ -19,6 +26,9 @@ vi.mock("obsidian", () => ({
 			throw Error("No mobile bar");
 		}
 		registerEvent() {}
+		registerDomEvent(target: EventTarget, name: string, fn: EventListener) {
+			target.addEventListener(name, fn);
+		}
 		loadData() {
 			return null;
 		}
@@ -69,6 +79,21 @@ test("M-5 no status bar, credentials retained until a cold read, visible conflic
 	expect(
 		mock.notices.mock.calls.filter((c) => String(c[0]).includes("暂停")),
 	).toHaveLength(1);
+});
+test("editor wait stays quiet and retries on blur", async () => {
+	const p = instance();
+	await p.onload();
+	const wake = vi.fn();
+	Reflect.set(p, "loop", { wake });
+	Reflect.set(p, "engine", {
+		problems: { "/tab.md": "Error: 等待编辑器空闲" },
+	});
+	const notices = mock.notices.mock.calls.length;
+	Reflect.get(p, "update")("暂停 1", []);
+	expect(mock.notices.mock.calls).toHaveLength(notices);
+	window.dispatchEvent(new Event("blur"));
+	document.dispatchEvent(new Event("focusout"));
+	expect(wake).toHaveBeenCalledTimes(2);
 });
 test("L-3 M-5 reject insecure or missing credentials; late registration cannot start a loop", async () => {
 	const p = instance();

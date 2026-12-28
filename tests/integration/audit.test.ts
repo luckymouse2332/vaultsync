@@ -583,6 +583,50 @@ test("H-1 bounded headers and authenticated bodies; control requests still progr
 		for (const s of sockets) s.destroy();
 	}
 }, 12000);
+test("idle Markdown tab catches up after blur and rejects edits during process", async () => {
+	const { a, vault, joinToken } = await createVaultPair();
+	const root = await mkdtemp(join(dir, "idle-"));
+	const { vault: obs } = createMockObsidianVault(root, false);
+	const { token } = await new Http(url, vault, joinToken).register();
+	let open = false,
+		focused = false,
+		buffer = "one";
+	const fs = new VaultFiles(
+		obs,
+		(_, old) => open && (focused || buffer !== old),
+	);
+	const peer = new Engine(fs, new Disk(), new Http(url, vault, token));
+	a.disk.write("tab.md", "one");
+	await a.sync();
+	await peer.sync();
+	open = focused = true;
+	a.disk.write("tab.md", "two");
+	await a.sync();
+	await peer.sync();
+	expect(await fs.read("tab.md")).toEqual(bytes("one"));
+	focused = false;
+	buffer = "unsaved";
+	await peer.sync(false);
+	expect(await fs.read("tab.md")).toEqual(bytes("one"));
+	buffer = "one";
+	expect(await peer.sync(false)).toHaveLength(0);
+	expect(await fs.read("tab.md")).toEqual(bytes("two"));
+	buffer = "two";
+	const process = obs.process.bind(obs);
+	obs.process = (file, fn, options) =>
+		process(
+			file,
+			(current) => {
+				buffer = "typed during download";
+				return fn(current);
+			},
+			options,
+		);
+	await expect(
+		fs.replace("tab.md", await sha(bytes("two")), bytes("three")),
+	).rejects.toThrow("编辑冲突");
+	expect(await fs.read("tab.md")).toEqual(bytes("two"));
+});
 test("H-5 active editor, invalid text, hidden children and case aliases protect originals", async () => {
 	const root = await mkdtemp(join(dir, "editor-"));
 	const { vault, files } = createMockObsidianVault(root, false);

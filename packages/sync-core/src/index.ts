@@ -41,7 +41,7 @@ export interface Files {
 		body: Uint8Array | null,
 	): Promise<void>;
 	move(from: string, to: string, expected: string): Promise<void>;
-	editable?(path: string): boolean;
+	editable?(path: string, original?: Uint8Array): boolean;
 	// An adapter may classify a rejected file operation as locally recoverable.
 	// Unknown failures stop the cycle with the durable intent still active.
 	localFailure?(error: unknown): boolean;
@@ -63,7 +63,7 @@ export class Engine {
 	private dirty = new Set<string>();
 	private full = true;
 	needsScan = false;
-	private expected = new Map<string, string | null>();
+	private expected = new Set<string>();
 	private blocked = new Set<string>();
 	problems: Record<string, string> = {};
 	recovery: string[] = [];
@@ -97,7 +97,9 @@ export class Engine {
 				throw Error("Device identity changed");
 			if (this.net.device) this.s.device = this.net.device;
 			try {
-				return await fn();
+				const result = await fn();
+				this.completed = this.s;
+				return result;
 			} finally {
 				this.problems = { ...this.s.problems };
 				this.recovery = Object.values(this.s.held).map((plan) => {
@@ -135,6 +137,18 @@ export class Engine {
 	private async hash(path: string) {
 		const data = await this.fs.read(path);
 		return data ? sha(data) : null;
+	}
+	private async verifyWrite(path: string, expected: string | null) {
+		// Claim only events preceding this read. A new notification during
+		// read/hash adds the path back and must survive a successful check.
+		const claimed = this.expected.has(path) && this.dirty.delete(path);
+		try {
+			if ((await this.hash(path)) !== expected)
+				throw new FileIssue("写后验证失败");
+		} catch (err) {
+			if (claimed) this.dirty.add(path);
+			throw err;
+		}
 	}
 	changed(path: string) {
 		if (hidden(path)) return false;
@@ -707,6 +721,26 @@ export class Engine {
 		const key = plan.targets[0]?.file;
 		if (!key) throw Error("Empty plan");
 		const resume = s.intent === plan || s.held[key] === plan;
+		const editable = async (path: string) => {
+			if (this.fs.editable?.(path) !== false) return true;
+			const step = plan.steps[0];
+			if (
+				plan.resolution ||
+				plan.steps.length !== 1 ||
+				step?.kind !== "replace" ||
+				!step.before ||
+				!step.after ||
+				step.from !== path ||
+				step.to !== path
+			)
+				return false;
+			const original = await this.fs.read(path);
+			if (!original || (await sha(original)) !== step.before) return false;
+			const ready = this.fs.editable(path, original);
+			if (!ready && path.toLowerCase().endsWith(".md"))
+				throw new FileIssue("等待编辑器空闲");
+			return ready;
+		};
 		const fail = (err: unknown) => {
 			for (const e of plan.targets) this.problem(e.path, err, e.file);
 		};
@@ -742,12 +776,11 @@ export class Engine {
 					const old = s.base[e.file];
 					if (old?.hash) {
 						const p = s.locations[e.file] ?? old.path;
-						if (this.fs.editable?.(p) === false)
-							throw new FileIssue("笔记正在编辑");
+						if (!(await editable(p))) throw new FileIssue("笔记正在编辑");
 						if (!plan.resolution && (await this.hash(p)) !== old.hash)
 							throw new FileIssue("原件已更改");
 					}
-					if (e.hash && this.fs.editable?.(e.path) === false)
+					if (e.hash && !(await editable(e.path)))
 						throw new FileIssue("目标正在编辑");
 				}
 				for (const [index, step] of plan.steps.entries()) {
@@ -811,10 +844,7 @@ export class Engine {
 			let saving = false;
 			this.check();
 			try {
-				if (
-					this.fs.editable?.(from) === false ||
-					this.fs.editable?.(to) === false
-				)
+				if (!(await editable(from)) || (to !== from && !(await editable(to))))
 					return hold("editor", "正在编辑，稍后重试");
 				const source = await this.hash(from);
 				const dest = kind === "move" ? await this.hash(to) : source;
@@ -831,17 +861,14 @@ export class Engine {
 					plan.started = true;
 					await this.save();
 					saving = false;
-					this.expected.set(from, null);
-					this.expected.set(to, after);
+					this.expected.add(from);
+					this.expected.add(to);
 					this.check();
 					if (kind === "move" && before) await this.fs.move(from, to, before);
 					else await this.fs.replace(to, before, data);
 				}
-				if (
-					(await this.hash(to)) !== after ||
-					(kind === "move" && (await this.hash(from)) !== null)
-				)
-					throw new FileIssue("写后验证失败");
+				await this.verifyWrite(to, after);
+				if (kind === "move") await this.verifyWrite(from, null);
 			} catch (err) {
 				if (
 					saving ||
@@ -912,13 +939,38 @@ export class Engine {
 	sync(force = true) {
 		return this.run(() => this.cycle(force));
 	}
+	get hasPendingEvents() {
+		return this.needsScan || this.dirty.size > 0;
+	}
+	// Read only the last completed cycle, never a partially applied intent.
+	private completed?: State;
+	overview() {
+		const state = this.completed;
+		if (!state) return;
+		let files = 0;
+		let latest: Revision | undefined;
+		for (const head of Object.values(state.heads)) {
+			if (head.hash) files++;
+			if (!latest || head.seq > latest.seq) latest = head;
+		}
+		return {
+			files,
+			queued: Object.keys(state.queue).length,
+			conflicts: Object.keys(state.conflicts).length,
+			cursor: state.cursor,
+			latest: latest && {
+				path: latest.path,
+				deleted: latest.hash === null,
+				local: state.device ? latest.device === state.device : undefined,
+			},
+		};
+	}
 	status(conflicts: Conflict[]) {
 		const issues = Object.keys(this.problems).length;
 		if (conflicts.length) return `冲突 ${conflicts.length}`;
 		if (issues) return `暂停 ${issues}`;
 		if (
-			this.needsScan ||
-			this.dirty.size ||
+			this.hasPendingEvents ||
 			this.s.intent ||
 			this.s.resolution ||
 			this.s.flight ||
@@ -1179,8 +1231,17 @@ export class Loop {
 			this.subscribe();
 			const full =
 				!this.lastFull || Date.now() - this.lastFull >= 15 * 60 * 1000;
-			const conflicts = await this.engine.sync(full);
+			let conflicts = await this.engine.sync(full);
 			if (full) this.lastFull = Date.now();
+			// A late event may have arrived while the write was being checked.
+			// Give it one incremental pass before publishing an intermediate status.
+			if (
+				!this.stopped &&
+				this.engine.hasPendingEvents &&
+				this.engine.status(conflicts) === "等待复核"
+			) {
+				conflicts = await this.engine.sync(false);
+			}
 			this.failures = 0;
 			if (!this.stopped) this.status(this.engine.status(conflicts), conflicts);
 		} catch (err) {

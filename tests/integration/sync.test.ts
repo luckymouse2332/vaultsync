@@ -294,6 +294,126 @@ test("binary, empty, Unicode, edit, rename identity, delete, no echo or clock or
 		rows.find((r) => r.path === "改名.md")?.file,
 	);
 });
+test("verified create, edit, move and deletion consume their own events", async () => {
+	const { a, b } = await create();
+	const replace = b.disk.replace.bind(b.disk);
+	b.disk.replace = async (path, before, body) => {
+		await replace(path, before, body);
+		if (!body) await b.engine.observedRemoval(path);
+		else {
+			expect(b.engine.changed(path)).toBe(false);
+			expect(b.engine.changed(path)).toBe(false);
+		}
+	};
+	const move = b.disk.move.bind(b.disk);
+	b.disk.move = async (from, to, hash) => {
+		await move(from, to, hash);
+		await b.engine.rename(from, to);
+		await b.engine.observedRemoval(from);
+	};
+	async function transfer() {
+		await a.sync();
+		expect(b.engine.status(await b.engine.sync(false))).toBe("已同步");
+		expect(await b.disk.snapshot()).toEqual(await a.disk.snapshot());
+	}
+	a.disk.write("a.md", "first");
+	await transfer();
+	a.disk.write("a.md", "second");
+	await transfer();
+	a.disk.files.delete("a.md");
+	a.disk.write("b.md", "second");
+	await a.engine.rename("a.md", "b.md");
+	await transfer();
+	a.disk.files.delete("b.md");
+	await a.engine.deleted("b.md");
+	await transfer();
+	expect(await b.net.changes(0)).toHaveLength(4);
+});
+test("a write notification during verification survives and syncs without polling", async () => {
+	const { a, b } = await create();
+	a.disk.write("note.md", "remote");
+	await a.sync();
+	const replace = b.disk.replace.bind(b.disk);
+	const read = b.disk.read.bind(b.disk);
+	let installed = false;
+	let reads = 0;
+	b.disk.replace = async (path, before, body) => {
+		await replace(path, before, body);
+		b.engine.changed(path);
+		installed = true;
+	};
+	b.disk.read = async (path) => {
+		const snapshot = await read(path);
+		if (installed && ++reads === 1) {
+			b.engine.changed(path);
+		}
+		return snapshot;
+	};
+	const updates: string[] = [];
+	b.net.subscribe = () => () => {};
+	const loop = new Loop(b.engine, b.net, (status) => updates.push(status));
+	try {
+		loop.wake(0);
+		await vi.waitFor(() => expect(updates[0]).toBe("已同步"), {
+			timeout: 3000,
+		});
+		expect(reads).toBeGreaterThanOrEqual(3);
+		expect(await b.net.changes(0)).toHaveLength(1);
+	} finally {
+		await loop.stop();
+	}
+});
+test("editing after the final snapshot is not discarded with the write echo", async () => {
+	const { a, b } = await create();
+	a.disk.write("note.md", "remote");
+	await a.sync();
+	const read = b.disk.read.bind(b.disk);
+	let reads = 0;
+	b.disk.read = async (path) => {
+		const snapshot = await read(path);
+		if (snapshot && ++reads === 2) {
+			b.disk.write(path, "user edit");
+			b.engine.changed(path);
+		}
+		return snapshot;
+	};
+	expect(b.engine.status(await b.sync())).toBe("等待复核");
+	await b.engine.sync(false);
+	await a.sync();
+	expect(a.disk.files.get("note.md")).toEqual(bytes("user edit"));
+});
+test("overview distinguishes unknown, empty, deleted and conflicting files", async () => {
+	const { a, b } = await create();
+	expect(a.engine.overview()).toBeUndefined();
+	await a.sync();
+	expect(a.engine.overview()).toMatchObject({ files: 0, cursor: 0 });
+	a.disk.write("note.md", "one");
+	a.disk.write("other.md", "two");
+	await a.sync();
+	await b.sync();
+	a.disk.files.delete("other.md");
+	await a.engine.deleted("other.md");
+	await a.sync();
+	await b.sync();
+	expect(b.engine.overview()).toMatchObject({
+		files: 1,
+		cursor: 3,
+		queued: 0,
+		conflicts: 0,
+		latest: { path: "other.md", deleted: true },
+	});
+	a.disk.write("note.md", "remote");
+	b.disk.write("note.md", "local");
+	await a.sync();
+	await b.sync();
+	expect(b.engine.overview()).toMatchObject({
+		files: 1,
+		cursor: 4,
+		queued: 1,
+		conflicts: 1,
+		latest: { path: "note.md", deleted: false },
+	});
+});
 test("ack lost, SIGKILL server, restart both clients, repeated event and interrupted local apply", async () => {
 	const pair = await create(),
 		{ a, b } = pair;

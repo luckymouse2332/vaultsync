@@ -2,6 +2,7 @@ import {
 	Modal,
 	Platform,
 	FileView,
+	MarkdownView,
 	Plugin,
 	PluginSettingTab,
 	Setting,
@@ -61,6 +62,8 @@ export default class VaultSync extends Plugin {
 	private generation = 0;
 	private registration?: Http;
 	private lastWarning = "";
+	private lastSynced?: Date;
+	private panel?: Modal;
 	private verifiedSecret?: string;
 	private async persist() {
 		const config = { ...this.settings };
@@ -96,6 +99,11 @@ export default class VaultSync extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			if (this.disposed) return;
 			this.ready = true;
+			const retry = () => {
+				if (this.status.startsWith("暂停")) this.loop?.wake();
+			};
+			this.registerDomEvent(document, "focusout", retry);
+			this.registerDomEvent(window, "blur", retry);
 			const v = this.app.vault;
 			for (const event of ["create", "modify", "delete"] as const) {
 				const wake = (f: { path: string }) => {
@@ -140,9 +148,13 @@ export default class VaultSync extends Plugin {
 	}
 	private update = (text: string, conflicts?: Conflict[]) => {
 		if (this.disposed) return;
+		const issues = Object.values(this.engine?.problems ?? {});
+		const waiting =
+			issues.length > 0 &&
+			issues.every((reason) => reason === "Error: 等待编辑器空闲");
 		const warning =
 			conflicts?.length ||
-			text.startsWith("暂停") ||
+			(text.startsWith("暂停") && !waiting) ||
 			text.includes("重试") ||
 			text.includes("Error")
 				? text
@@ -154,6 +166,7 @@ export default class VaultSync extends Plugin {
 		if (conflicts) this.conflicts = conflicts;
 		this.bar?.setText(`VaultSync · ${text}`);
 		this.tab.status?.setButtonText(text);
+		if (this.panel && this.engine) this.renderReview(this.panel, this.engine);
 	};
 	private async start() {
 		if (this.disposed || !this.ready) return;
@@ -169,13 +182,19 @@ export default class VaultSync extends Plugin {
 		if (!dir) throw Error("插件目录不可用");
 		if (this.disposed || g !== this.generation || !this.settings.connected)
 			return;
-		this.files = new VaultFiles(this.app.vault, (p) => {
+		this.files = new VaultFiles(this.app.vault, (p, original) => {
 			let open = false;
 			this.app.workspace.iterateAllLeaves((leaf) => {
 				if (
 					leaf.view instanceof FileView &&
 					leaf.view.file &&
-					pathKey(leaf.view.file.path) === pathKey(p)
+					pathKey(leaf.view.file.path) === pathKey(p) &&
+					(original === undefined ||
+						!(leaf.view instanceof MarkdownView) ||
+						(leaf.view.containerEl.ownerDocument.hasFocus() &&
+							leaf.view.editor.hasFocus()) ||
+						leaf.view.getViewData() !== original ||
+						leaf.view.editor.getValue() !== original)
 				)
 					open = true;
 			});
@@ -193,6 +212,7 @@ export default class VaultSync extends Plugin {
 		);
 		this.loop = new Loop(this.engine, net, (message, conflicts) => {
 			if (g !== this.generation || this.disposed) return;
+			if (message === "已同步") this.lastSynced = new Date();
 			this.update(message, conflicts);
 			if (conflicts && !this.settings.initialized) {
 				this.settings.initialized = true;
@@ -261,6 +281,8 @@ export default class VaultSync extends Plugin {
 		}
 	}
 	async disconnect() {
+		this.panel?.close();
+		this.lastSynced = undefined;
 		this.generation++;
 		this.registration?.cancel();
 		this.settings.connected = false;
@@ -276,6 +298,7 @@ export default class VaultSync extends Plugin {
 		this.update("已断开", []);
 	}
 	onunload() {
+		this.panel?.close();
 		this.disposed = true;
 		this.registration?.cancel();
 		this.generation++;
@@ -287,8 +310,92 @@ export default class VaultSync extends Plugin {
 			new Notice(this.status);
 			return;
 		}
+		this.panel?.close();
 		const modal = new Modal(this.app);
+		this.panel = modal;
+		modal.onClose = () => {
+			if (this.panel === modal) this.panel = undefined;
+		};
+		this.renderReview(modal, engine);
+		modal.open();
+	}
+	private renderReview(modal: Modal, engine: Engine) {
+		const el = modal.contentEl;
+		el.empty();
 		modal.setTitle(`VaultSync · ${this.status}`);
+		const info = engine.overview();
+		const time = this.lastSynced?.toLocaleString("zh-CN", { hour12: false });
+		new Setting(el)
+			.setName(this.app.vault.getName())
+			.setDesc(time ? `上次同步成功于 ${time}` : "本次启动后尚未完成同步")
+			.addButton((btn) =>
+				btn
+					.setButtonText("立即同步")
+					.setCta()
+					.onClick(() => {
+						btn.setDisabled(true).setButtonText("同步中…");
+						this.loop?.wake(0);
+					}),
+			);
+		const grid = el.createDiv();
+		grid.setCssStyles({
+			display: "grid",
+			gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+			gap: "var(--size-4-2)",
+			marginBottom: "var(--size-4-4)",
+		});
+		for (const [label, count] of [
+			["远端文件", info?.files],
+			["本地待提交", info?.queued],
+			["冲突", info?.conflicts],
+		] as const) {
+			const cell = grid.createDiv();
+			cell.setCssStyles({
+				backgroundColor: "var(--background-secondary)",
+				borderRadius: "var(--radius-m)",
+				padding: "var(--size-4-3)",
+				textAlign: "center",
+			});
+			cell.createDiv({ text: count?.toLocaleString() ?? "—" }).setCssStyles({
+				fontSize: "var(--font-ui-larger)",
+				fontWeight: "600",
+				color:
+					label === "冲突" && count
+						? "var(--text-warning)"
+						: "var(--text-normal)",
+			});
+			cell
+				.createDiv({ text: label })
+				.setCssStyles({
+					color: "var(--text-muted)",
+					fontSize: "var(--font-ui-small)",
+				});
+		}
+		const latest = info?.latest;
+		if (latest) {
+			const source =
+				latest.local === undefined
+					? ""
+					: latest.local
+						? "本设备 · "
+						: "其他设备 · ";
+			new Setting(el)
+				.setName("最近变更")
+				.setDesc(
+					`${source}${latest.deleted ? "删除" : "更新"} · ${latest.path}`,
+				);
+		} else if (info && this.status === "已同步") {
+			el.createEl("p", {
+				text: "还没有同步记录。新建笔记后，VaultSync 会自动同步。",
+			});
+		}
+		el.createDiv({
+			text: `VaultSync v${this.manifest.version}${info ? `  ·  已接收 ${info.cursor} 条变更` : ""}`,
+		}).setCssStyles({
+			fontSize: "var(--font-ui-smaller)",
+			color: "var(--text-muted)",
+			marginBottom: "var(--size-4-2)",
+		});
 		for (const details of engine.recovery) {
 			const row = new Setting(modal.contentEl).setName("恢复未完成的文件操作");
 			row.descEl.createEl("pre", { text: details });
@@ -368,7 +475,6 @@ export default class VaultSync extends Plugin {
 					}),
 				);
 		}
-		modal.open();
 	}
 }
 class SettingsTab extends PluginSettingTab {
